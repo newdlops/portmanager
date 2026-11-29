@@ -1,68 +1,79 @@
-import type { HostPortExposure, LogicalNetwork } from "../../shared/types";
+import type { HostDefaultNetworkSelection, HostPortExposure, LogicalNetwork } from "../../shared/types";
 
 /**
- * Selects the network endpoint that should satisfy hookless host-machine
- * localhost clients for one logical port.
+ * Decides which logical network, if any, answers localhost clients that carry
+ * no network identity: browsers, GUI tools, and shells attached to no network.
  *
- * The data plane still lives in the extension/platform layers. This policy only
- * chooses a stable target and refuses candidates that would proxy back into the
- * same host localhost port.
+ * Such a client dials the same `127.0.0.1:<port>` as every network's own
+ * clients, so the connection itself never says which network it means. Earlier
+ * versions guessed per port (the owner window's network, then the first live
+ * backend, then registry order). One client then saw several networks at once,
+ * and the answer changed whenever a container started or another window took
+ * over the router. The target is now one explicit network for every port, or
+ * none; the data plane still lives in the extension and platform layers.
  */
 
-export interface HostDefaultGatewaySelectionOptions {
-  /** User/window-selected network wins when it has a candidate for the port. */
-  readonly preferredNetworkId?: string;
-  /** Candidates backed by the latest listener snapshot win when no preference matches. */
-  readonly observedExposureIds?: ReadonlySet<string>;
-  /** Stable logical network order used when no explicit preference exists. */
-  readonly networks?: readonly Pick<LogicalNetwork, "id" | "name">[];
+/** Setting value that keeps host localhost closed even when only one network exists. */
+export const HOST_DEFAULT_NETWORK_NONE = "none";
+
+/**
+ * Resolves the configured host default network against the networks that exist.
+ *
+ * The setting holds a network id (written by the selection command) or a
+ * network name (typed by hand). A value that matches no network is ignored
+ * rather than guessed at. With no usable value, a lone network is the default
+ * because nothing else could be meant; two or more networks need a choice.
+ */
+export function resolveHostDefaultNetwork(
+  networks: readonly Pick<LogicalNetwork, "id" | "name">[],
+  configuredNetwork: string | undefined,
+): HostDefaultNetworkSelection | undefined {
+  const configured = configuredNetwork?.trim() ?? "";
+
+  if (configured.length > 0) {
+    const byId = networks.find((network) => network.id === configured);
+    if (byId !== undefined) {
+      return { networkId: byId.id, source: "selected" };
+    }
+
+    if (configured.toLowerCase() === HOST_DEFAULT_NETWORK_NONE) {
+      return undefined;
+    }
+
+    // A name shared by several networks does not identify one of them.
+    const byName = networks.filter((network) => network.name === configured);
+    if (byName.length === 1) {
+      return { networkId: byName[0]!.id, source: "selected" };
+    }
+  }
+
+  return networks.length === 1 ? { networkId: networks[0]!.id, source: "sole-network" } : undefined;
 }
 
+/**
+ * Selects the host default network's endpoint for one logical port.
+ *
+ * Returns undefined when no host default network exists or it does not serve
+ * the port, so the caller refuses the connection instead of borrowing another
+ * network's service. Candidates that would proxy back into the same host
+ * localhost port are never eligible.
+ */
 export function selectHostDefaultGatewayExposure(
   exposures: readonly HostPortExposure[],
-  options: HostDefaultGatewaySelectionOptions = {},
+  hostDefaultNetworkId: string | undefined,
 ): HostPortExposure | undefined {
-  const candidates = exposures.filter((exposure) => !isSelfLoopingLocalhostTarget(exposure));
-  if (candidates.length === 0) {
+  if (hostDefaultNetworkId === undefined) {
     return undefined;
   }
 
-  const sortedCandidates = sortHostDefaultGatewayCandidates(candidates, options.networks ?? []);
-  if (options.preferredNetworkId !== undefined) {
-    const preferred = sortedCandidates.find((exposure) => exposure.networkId === options.preferredNetworkId);
-    if (preferred !== undefined) {
-      return preferred;
-    }
-  }
-
-  const observedExposureIds = options.observedExposureIds;
-  if (observedExposureIds !== undefined) {
-    const observed = sortedCandidates.find((exposure) => observedExposureIds.has(exposure.id));
-    if (observed !== undefined) {
-      return observed;
-    }
-  }
-
-  return sortedCandidates[0];
-}
-
-function sortHostDefaultGatewayCandidates(
-  exposures: readonly HostPortExposure[],
-  networks: readonly Pick<LogicalNetwork, "id" | "name">[],
-): HostPortExposure[] {
-  const networkOrder = new Map(networks.map((network, index) => [network.id, index]));
-  const networkNameById = new Map(networks.map((network) => [network.id, network.name.toLowerCase()]));
-
-  return [...exposures].sort((left, right) => {
-    return (
-      compareNumber(networkOrder.get(left.networkId) ?? Number.MAX_SAFE_INTEGER, networkOrder.get(right.networkId) ?? Number.MAX_SAFE_INTEGER) ||
-      compareString(networkNameById.get(left.networkId) ?? "", networkNameById.get(right.networkId) ?? "") ||
-      compareString(left.networkId, right.networkId) ||
-      compareString(left.targetAddress, right.targetAddress) ||
-      compareNumber(left.targetPort, right.targetPort) ||
-      compareString(left.id, right.id)
-    );
-  });
+  return exposures
+    .filter((exposure) => exposure.networkId === hostDefaultNetworkId && !isSelfLoopingLocalhostTarget(exposure))
+    .sort(
+      (left, right) =>
+        compareString(left.targetAddress, right.targetAddress) ||
+        left.targetPort - right.targetPort ||
+        compareString(left.id, right.id),
+    )[0];
 }
 
 function isSelfLoopingLocalhostTarget(exposure: HostPortExposure): boolean {
@@ -83,8 +94,4 @@ function isHostLocalAddress(host: string): boolean {
 
 function compareString(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
-}
-
-function compareNumber(left: number, right: number): number {
-  return left - right;
 }

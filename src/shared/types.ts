@@ -380,6 +380,16 @@ export interface ComposeAttachment {
  * rows are transient UI candidates; attaching one creates a ComposeAttachment
  * with durable route rows.
  */
+/**
+ * The single logical network that host localhost clients with no network
+ * identity (browsers, GUI tools, unattached shells) are routed to.
+ */
+export interface HostDefaultNetworkSelection {
+  readonly networkId: string;
+  /** `selected`: named by the setting. `sole-network`: implied because it is the only network. */
+  readonly source: "selected" | "sole-network";
+}
+
 export interface BrokenContainer {
   /** Stable UI id derived from runtime and container id. */
   readonly id: string;
@@ -443,6 +453,8 @@ export interface NetworkSnapshot {
   readonly containerServiceCandidates: readonly ContainerServiceCandidate[];
   /** Containers whose runtime metadata is corrupt, so `container ls -a` cannot list them. */
   readonly brokenContainers?: readonly BrokenContainer[];
+  /** Network that answers host localhost clients carrying no network identity, when one applies. */
+  readonly hostDefaultNetwork?: HostDefaultNetworkSelection;
   /** Runtime adapters available on this platform/build. */
   readonly runtimes: readonly NetworkRuntimeDescriptor[];
   /** Current VS Code window's relationship to the single automatic control-plane owner. */

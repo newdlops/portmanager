@@ -4,6 +4,10 @@ All notable changes to Port Manager are documented in this file.
 
 ## Unreleased
 
+- Stop guessing which network a localhost connection means when its source process belongs to no logical network (a browser, a database GUI, an unattached terminal). The gateway used to pick a network per port: the router-owning window's network, then the first network with a live backend, then registry order. One client could therefore reach one network's database and another network's web port, and the target changed when containers started or another window took over the router. Such connections now reach a host-global listener first, then one explicit host default network, and are refused otherwise. Clients that belong to a network are routed exactly as before.
+- Add the machine-scoped `portManager.hostDefaultNetwork` setting and the `Select Host Default Network` command (palette, network context menu, and a `Localhost Default` row under System > Browser access & DNS). With one network it is the host default automatically; with several, the connections are refused until one is selected, and the owner window explains the first refusal once. `none` keeps host localhost closed. The macOS host-local pf redirect follows the same network. To reach any other network from outside it, use `<network>.pm:<port>`.
+- Declare the `onCommand` activation event for `Remove Broken Container`, matching every other command.
+
 ## 0.0.8277
 
 - Keep Compose services discoverable when the runtime has a container with lost metadata. Docker Desktop fails `container ls -a --format '{{json .}}'` for the whole listing when one container reports `rw layer snapshot not found`, which left the Services section empty. Discovery now re-lists without such containers and reports them separately.

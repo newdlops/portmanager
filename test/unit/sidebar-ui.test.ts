@@ -230,6 +230,7 @@ test("non-owner windows show ownership transfer guidance while keeping actions a
     "portManager.addHostAccessBinding",
     "portManager.addComposePublishedPort",
     "portManager.attachProcessToNetwork",
+    "portManager.selectHostDefaultNetwork",
     "portManager.saveBindingPreset",
     "portManager.applyBindingPreset",
     "portManager.clearNetworkCache",
@@ -432,6 +433,51 @@ test("routes whose network row is gone surface as stale root scopes", () => {
   assert.equal(stale?.description, "Stale · 1 route");
   const routes = provider.getChildren(stale as never) as Array<{ label: string; description: string }>;
   assert.deepEqual(routes.map((item) => [item.label, item.description]), [["3000 → 127.9.9.9:3000", "node"]]);
+});
+
+test("the sidebar names the localhost default network and offers the picker", () => {
+  const sidebar = loadSidebarTreeForFixtureTests();
+  const networks = ["alpha", "beta"].map((id) => ({
+    id, name: id, status: "running", runtimeKind: "proxy", createdAt: "2026-11-15T00:00:00.000Z",
+  })) as LogicalNetwork[];
+  const createProvider = (snapshot: Partial<NetworkSnapshot>) => new sidebar.PortManagerTreeProvider({
+    getSnapshot: () => ({
+      networks, attachments: [], exposures: [], hostAccessBindings: [], composeAttachments: [],
+      terminalWindows: [], terminalCandidates: [], containerServiceCandidates: [], runtimes: [],
+      controlPlane: { role: "owner", currentPid: 7 }, ...snapshot,
+    }) as unknown as NetworkSnapshot,
+    getDaemonStatus: () => ({ status: "running", pid: 0, listenerCount: 0, routeCount: 0, updatedAt: "now" }) as never,
+    getAgentSnapshot: () => ({ routes: [] }) as unknown as AgentSnapshot,
+    getBrowserDnsResolverStatus: () => ({ supported: false, records: [] }) as never,
+    onDidChange: () => ({ dispose(): void {} }),
+  });
+  type Row = { label: string; description: string; command?: { command: string } };
+  const localhostRow = (provider: ReturnType<typeof createProvider>): Row | undefined => {
+    const roots = provider.getChildren() as Row[];
+    const system = roots.find((item) => item.label === "System");
+    const groups = provider.getChildren(system as never) as Row[];
+    const browserGroup = groups.find((item) => item.label === "Browser access & DNS");
+    return (provider.getChildren(browserGroup as never) as Row[]).find((item) => item.label === "Localhost Default");
+  };
+
+  // Several networks and no selection: nothing is implied, and the row says so.
+  const unselected = createProvider({});
+  assert.equal(localhostRow(unselected)?.description, "Not selected · localhost stays closed");
+  assert.equal(localhostRow(unselected)?.command?.command, "portManager.selectHostDefaultNetwork");
+  assert.deepEqual(
+    (unselected.getChildren() as Row[]).filter((item) => networks.some((network) => network.name === item.label)).map((item) => item.description),
+    ["Idle", "Idle"],
+  );
+
+  const selected = createProvider({ hostDefaultNetwork: { networkId: "beta", source: "selected" } });
+  assert.equal(localhostRow(selected)?.description, "beta");
+  assert.deepEqual(
+    (selected.getChildren() as Row[]).filter((item) => networks.some((network) => network.name === item.label)).map((item) => item.description),
+    ["Idle", "Idle · localhost default"],
+  );
+
+  const sole = createProvider({ networks: [networks[0]!], hostDefaultNetwork: { networkId: "alpha", source: "sole-network" } });
+  assert.equal(localhostRow(sole)?.description, "alpha · only network");
 });
 
 test("network descriptions lead with state and preserve singular counts", () => {

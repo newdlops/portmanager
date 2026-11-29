@@ -27,7 +27,9 @@ import {
 import {
   readContainerEventsWatchEnabled,
   readContainerRuntimeSettings,
+  readHostDefaultNetworkSetting,
   readPortManagerSettings,
+  writeHostDefaultNetworkSetting,
 } from "../config/vscode-settings";
 import {
   LogicalNetworkRegistry,
@@ -39,7 +41,11 @@ import {
   detectBrowserDnsDrift,
   type BrowserDnsDriftReason,
 } from "../core/networks/browser-dns-drift";
-import { selectHostDefaultGatewayExposure } from "../core/networks/host-default-gateway";
+import {
+  HOST_DEFAULT_NETWORK_NONE,
+  resolveHostDefaultNetwork,
+  selectHostDefaultGatewayExposure,
+} from "../core/networks/host-default-gateway";
 import { LocalDnsRecoveryWithoutPrivilegesError } from "../shared/errors";
 import {
   ACTUAL_LOOPBACK_HOST_ENV,
@@ -163,6 +169,7 @@ import type {
   LogicalPortRoute,
   NetworkRuntimeDescriptor,
   NetworkRuntimeKind,
+  HostDefaultNetworkSelection,
   NetworkSnapshot,
   PortManagerSettings,
   RegisteredProcessInput,
@@ -805,6 +812,9 @@ export class PortManagerNetworkService implements DisposableLike {
   /** Throttles the escaped-server scan so bursty snapshots don't re-capture repeatedly. */
   private lastEscapedRespawnScanAtMs = 0;
 
+  /** True after this window explained a refused identity-less localhost connection; reset when the setting changes. */
+  private hostDefaultNetworkNoticeShown = false;
+
   /** Logical port gateway attribution verdicts keyed by client (pid, startTime). */
   private readonly routerVerdictCache = new RouterVerdictCache({
     networkTtlMs: ROUTER_NETWORK_VERDICT_TTL_MS,
@@ -1145,6 +1155,12 @@ export class PortManagerNetworkService implements DisposableLike {
             void this.refreshContainerServices({ background: true });
           }
         }
+        if (event.affectsConfiguration("portManager.hostDefaultNetwork")) {
+          // Settings changes raise no registry event, so repaint every window's
+          // sidebar here; the router reads the setting on each connection.
+          this.hostDefaultNetworkNoticeShown = false;
+          this.localChangeEvents.emit();
+        }
         if (event.affectsConfiguration("portManager")) {
           void this.refreshVscodeWindowTerminalEnvironment({ interactive: false });
           if (this.ownsControlPlaneLease || this.ownsLogicalRouterLease) {
@@ -1476,13 +1492,27 @@ export class PortManagerNetworkService implements DisposableLike {
 
   /** Returns the latest logical network snapshot for the sidebar. */
   getSnapshot(): NetworkSnapshot {
+    const hostDefaultNetwork = this.getHostDefaultNetwork();
+
     return {
       ...this.registry.getSnapshot(),
       ...(this.vscodeWindowTerminalBinding !== undefined
         ? { vscodeWindowTerminalBinding: this.vscodeWindowTerminalBinding }
         : {}),
+      ...(hostDefaultNetwork !== undefined ? { hostDefaultNetwork } : {}),
       controlPlane: this.getControlPlaneStatus(),
     };
+  }
+
+  /**
+   * Returns the one network that answers host localhost clients carrying no
+   * network identity, or undefined when such connections are refused.
+   *
+   * Read from the machine-scoped setting on every call so all windows agree,
+   * whichever of them currently owns the router.
+   */
+  getHostDefaultNetwork(): HostDefaultNetworkSelection | undefined {
+    return resolveHostDefaultNetwork(this.registry.getSnapshot().networks, readHostDefaultNetworkSetting());
   }
 
   /** Returns this extension host's current role in the cross-window control plane. */
@@ -2460,6 +2490,12 @@ export class PortManagerNetworkService implements DisposableLike {
 
     const removedNetwork = this.registry.removeNetwork(networkId);
     if (removedNetwork !== undefined) {
+      // A removed network cannot stay the host default. Its id would be ignored
+      // anyway, but clearing it keeps the setting from naming something gone.
+      const configuredHostDefault = readHostDefaultNetworkSetting();
+      if (configuredHostDefault === removedNetwork.id || configuredHostDefault === removedNetwork.name) {
+        await writeHostDefaultNetworkSetting(undefined).catch(() => undefined);
+      }
       // Network removal is an explicit user gesture. Reconcile after the
       // registry mutation so a last-network removal can clear its PF rules.
       await this.syncBrowserNetworkProxies({ allowAdministratorPrompt: true }).catch(() => undefined);
@@ -6506,16 +6542,19 @@ export class PortManagerNetworkService implements DisposableLike {
    * Resolves the target for a client with no network identity.
    *
    * A missing network id here means the client is hookless, host-scoped, or
-   * otherwise unattributable. Route only through host-observable policy:
-   * a live host-global listener first, then the stable host-default route,
-   * then an explicit legacy network-less owner.
+   * otherwise unattributable, so the connection carries nothing that names a
+   * network. The answer is therefore one fixed namespace, never a per-port
+   * guess: a live host-global listener first, then the single host default
+   * network, then an explicit legacy network-less owner. Anything else is
+   * refused, exactly as a closed host port would be.
    */
   private async resolveNonNetworkClientTarget(
     logicalPort: number,
     clientCwd: string | undefined,
   ): Promise<LogicalPortRouterTarget> {
     const settings = readPortManagerSettings();
-    if (settings.globalNetwork && usesLoopbackAddressOnlyRouting(settings)) {
+    const usesHostDefaultNetwork = settings.globalNetwork && usesLoopbackAddressOnlyRouting(settings);
+    if (usesHostDefaultNetwork) {
       const globalSamePortTarget = await this.resolveGlobalSamePortClientTarget(logicalPort);
       if (globalSamePortTarget !== undefined) {
         await this.waitForBackendReachable(globalSamePortTarget.host, globalSamePortTarget.port);
@@ -6531,10 +6570,80 @@ export class PortManagerNetworkService implements DisposableLike {
 
     const ownerRoute = this.findNonNetworkOwnerRoute(logicalPort, clientCwd);
     if (ownerRoute === undefined) {
+      if (usesHostDefaultNetwork) {
+        this.noteUnselectedHostDefaultRefusal(logicalPort);
+      }
       throw new Error(`No non-network owner for localhost:${logicalPort}; refusing.`);
     }
 
     return { host: ownerRoute.host, port: ownerRoute.actualPort };
+  }
+
+  /**
+   * Explains, once per setting state, why an identity-less localhost connection
+   * was refused although networks serve the port.
+   *
+   * Without this the refusal looks like a stopped server. The notice stays
+   * quiet when the user chose to keep host localhost closed, and when no
+   * network serves the port at all, because then nothing could be selected.
+   */
+  private noteUnselectedHostDefaultRefusal(logicalPort: number): void {
+    if (this.hostDefaultNetworkNoticeShown) {
+      return;
+    }
+
+    const snapshot = this.registry.getSnapshot();
+    if (
+      snapshot.networks.length < 2 ||
+      this.getHostDefaultNetwork() !== undefined ||
+      readHostDefaultNetworkSetting()?.toLowerCase() === HOST_DEFAULT_NETWORK_NONE
+    ) {
+      return;
+    }
+
+    // Same eligibility as resolveHostDefaultGatewayClientTarget: compose service
+    // ports always, hook-tracked routes only on fixed-protocol ports.
+    const servingNetworkIds = new Set<string>();
+    for (const attachment of snapshot.composeAttachments) {
+      if (
+        isRoutableComposeAttachment(attachment) &&
+        attachment.ports.some((port) => port.protocol === "tcp" && port.logicalPort === logicalPort)
+      ) {
+        servingNetworkIds.add(attachment.networkId);
+      }
+    }
+    if (this.isFixedProtocolPort(logicalPort)) {
+      for (const route of this.processService?.getSnapshot().routes ?? []) {
+        if (
+          route.networkId !== undefined &&
+          route.networkId !== GLOBAL_LOGICAL_NETWORK_ID &&
+          route.logicalPort === logicalPort &&
+          isLiveListenRoute(route)
+        ) {
+          servingNetworkIds.add(route.networkId);
+        }
+      }
+    }
+    if (servingNetworkIds.size === 0) {
+      return;
+    }
+
+    this.hostDefaultNetworkNoticeShown = true;
+    void vscode.window
+      .showInformationMessage(
+        `Port Manager refused a localhost:${logicalPort} connection from a process outside every logical network. ` +
+          `${servingNetworkIds.size} ${servingNetworkIds.size === 1 ? "network serves" : "networks serve"} this port, ` +
+          "and no host default network is selected.",
+        "Select Host Default Network",
+      )
+      .then(
+        (choice) => {
+          if (choice !== undefined) {
+            void vscode.commands.executeCommand("portManager.selectHostDefaultNetwork");
+          }
+        },
+        () => undefined,
+      );
   }
 
   /**
@@ -6599,10 +6708,12 @@ export class PortManagerNetworkService implements DisposableLike {
   }
 
   /**
-   * Selects the raw TCP target used by hookless host clients. Fixed-protocol
-   * route candidates mirror the host-local pf redirect policy; compose service
+   * Selects the raw TCP target used by hookless host clients: the host default
+   * network's endpoint for this port, or nothing. Fixed-protocol route
+   * candidates mirror the host-local pf redirect policy; compose service
    * candidates are also eligible because they are already explicit host-visible
    * service publications even when the user overrides the fixed-protocol list.
+   * A port that only other networks serve stays closed to these clients.
    */
   private resolveHostDefaultGatewayClientTarget(logicalPort: number): LogicalPortRouterTarget | undefined {
     const registrySnapshot = this.registry.getSnapshot();
@@ -6633,19 +6744,14 @@ export class PortManagerNetworkService implements DisposableLike {
       return undefined;
     }
 
-    const preferredNetworkId =
-      this.vscodeWindowTerminalBinding?.status === "attached" ? this.vscodeWindowTerminalBinding.networkId : undefined;
-    const exposure = selectHostDefaultGatewayExposure(exposures, {
-      networks: registrySnapshot.networks,
-      preferredNetworkId,
-      observedExposureIds: collectObservedHostGatewayExposureIds(exposures, processSnapshot?.listeners ?? []),
-    });
+    const hostDefaultNetworkId = this.getHostDefaultNetwork()?.networkId;
+    const exposure = selectHostDefaultGatewayExposure(exposures, hostDefaultNetworkId);
 
     if (exposure === undefined) {
       if (devLogEnabled()) {
         devLog(
           "ts-router",
-          `host-default logical_port=${logicalPort} preferred=${preferredNetworkId ?? "-"} ` +
+          `host-default logical_port=${logicalPort} hostDefault=${hostDefaultNetworkId ?? "-"} ` +
             `fixed=${isFixedProtocolPort ? 1 : 0} ` +
             `routeCandidates=${routeExposures.length} composeCandidates=${composeExposures.length} ` +
             `generatedComposeCandidates=${generatedComposeExposures.length} -> MISS (no target)`,
@@ -7179,16 +7285,15 @@ export class PortManagerNetworkService implements DisposableLike {
       [],
       registrySnapshot.composeAttachments,
     );
-    // Prefer the explicit window network, otherwise use the stable first
-    // currently observed backend. A live global listener always wins. Redirect
-    // sniffers live on the hidden alias rather than the browser alias.
+    // Redirect only into the host default network, the same single network the
+    // gateway resolver uses, so both localhost paths agree. A live global
+    // listener always wins. Redirect sniffers live on the hidden alias rather
+    // than the browser alias.
     const hostLocalGatewayRedirects = selectHostLocalGatewayRedirects(
       hostLocalGatewayExposures,
-      networks,
       hostLocalGatewayPorts,
-      this.vscodeWindowTerminalBinding?.status === "attached" ? this.vscodeWindowTerminalBinding.networkId : undefined,
+      this.getHostDefaultNetwork()?.networkId,
       collectGlobalSamePortListenerPorts(snapshot?.listeners ?? []),
-      collectObservedHostGatewayExposureIds(hostLocalGatewayExposures, snapshot?.listeners ?? []),
     );
     const observedEndpoints = mergeBrowserProxyEndpoints(
       exposureEndpointPairs.map(([exposureEndpoint]) => exposureEndpoint),
@@ -10907,11 +11012,9 @@ function hostGatewayExposureId(networkId: string, logicalPort: number): string {
 
 function selectHostLocalGatewayRedirects(
   exposures: readonly HostPortExposure[],
-  networks: readonly LogicalNetwork[],
   hostLocalGatewayPorts: ReadonlySet<number>,
-  preferredHostDefaultNetworkId: string | undefined,
+  hostDefaultNetworkId: string | undefined,
   globalSamePortListenerPorts: ReadonlySet<number> = new Set(),
-  observedExposureIds: ReadonlySet<string> = new Set(),
 ): readonly HostLocalGatewayRedirect[] {
   const exposuresByPort = new Map<number, HostPortExposure[]>();
 
@@ -10930,11 +11033,7 @@ function selectHostLocalGatewayRedirects(
       continue;
     }
 
-    const exposure = selectHostDefaultGatewayExposure(portExposures, {
-      networks,
-      preferredNetworkId: preferredHostDefaultNetworkId,
-      observedExposureIds,
-    });
+    const exposure = selectHostDefaultGatewayExposure(portExposures, hostDefaultNetworkId);
     if (exposure === undefined) {
       continue;
     }
@@ -10956,30 +11055,6 @@ function selectHostLocalGatewayRedirects(
   }
 
   return redirects.sort((left, right) => left.port - right.port || left.networkId.localeCompare(right.networkId));
-}
-
-/** Matches host-gateway candidates to the latest OS listener snapshot. */
-function collectObservedHostGatewayExposureIds(
-  exposures: readonly HostPortExposure[],
-  listeners: readonly ListeningPort[],
-): ReadonlySet<string> {
-  const observedIds = new Set<string>();
-
-  for (const exposure of exposures) {
-    const targetHost = exposure.targetAddress.trim().length === 0 ? "127.0.0.1" : exposure.targetAddress;
-    if (
-      listeners.some(
-        (listener) =>
-          listener.protocol === "tcp" &&
-          listener.port === exposure.targetPort &&
-          endpointHostMatches(listener.localAddress, targetHost),
-      )
-    ) {
-      observedIds.add(exposure.id);
-    }
-  }
-
-  return observedIds;
 }
 
 /** Ports already owned by the reserved host-global loopback must bypass PF redirects. */

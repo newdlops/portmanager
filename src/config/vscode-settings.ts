@@ -117,6 +117,27 @@ export function readPortManagerSettings(): PortManagerSettings {
   };
 }
 
+/**
+ * Reads the network that answers host localhost clients with no network
+ * identity. The value is a network id or name; empty means "not chosen".
+ *
+ * The setting is machine-scoped in package.json, so a workspace cannot
+ * override it: the router runs in whichever window owns the lease, and a
+ * per-workspace value would make every other window's localhost depend on it.
+ */
+export function readHostDefaultNetworkSetting(): string | undefined {
+  const value = vscode.workspace.getConfiguration("portManager").get<string>("hostDefaultNetwork", "");
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  return trimmed.length === 0 ? undefined : trimmed;
+}
+
+/** Stores the host default network for every window; undefined removes the choice. */
+export async function writeHostDefaultNetworkSetting(value: string | undefined): Promise<void> {
+  await vscode.workspace
+    .getConfiguration("portManager")
+    .update("hostDefaultNetwork", value, vscode.ConfigurationTarget.Global);
+}
+
 /** Reads container runtime settings used by the logical network adapter. */
 export function readContainerRuntimeSettings(): ContainerRuntimeSettings {
   const config = vscode.workspace.getConfiguration("portManager");

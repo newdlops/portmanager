@@ -205,6 +205,7 @@ macOS removes `DYLD_INSERT_LIBRARIES` from launchers signed with the hardened ru
 - `portManager.virtualPortRangeEnd`: last actual port used by hashed routing.
 - `portManager.preferredPorts`: ports watched in the background and suggested by prompts.
 - `portManager.fixedProtocolPorts`: ports the native hook leaves untouched; set to `[]` to make every bind port eligible for logical routing.
+- `portManager.hostDefaultNetwork`: the one logical network (id or name) that answers `localhost` for processes outside every network, such as browsers, database GUIs, and unattached terminals. Those connections reach a host-global server first, then this network, and are refused otherwise. Empty uses a single network automatically and refuses when several exist; `none` always refuses. Machine-scoped, so every window agrees. Name another network explicitly with `<network>.pm:<port>`.
 - `portManager.autoOpenBrowser`: open routed URLs after managed process launch.
 - `portManager.showConflictNotification`: show a notification when a managed process is routed.
 - `portManager.monitorAllListeningPorts`: show all listening TCP ports reported by the agent.
@@ -220,6 +221,7 @@ macOS removes `DYLD_INSERT_LIBRARIES` from launchers signed with the hardened ru
 - `Port Manager: Create Isolated Worktree`
 - `Port Manager: Create Logical Network`
 - `Port Manager: Open Terminal in Logical Network`
+- `Port Manager: Select Host Default Network`
 - `Port Manager: Install or Repair pm Shell Integration`
 - `Port Manager: Repair Local DNS`
 - `Port Manager: Start Daemon`

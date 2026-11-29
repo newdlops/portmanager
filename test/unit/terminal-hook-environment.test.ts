@@ -2500,7 +2500,7 @@ test("logical router classifies clients by process tree label before hook enviro
 
   // In address-only mode, an unattributable router client is a pure host
   // execution that did not inherit hook state. A hooked global same-port
-  // listener wins; the stable host-default route remains the fallback.
+  // listener wins; the single host default network is the only fallback.
   assert.equal(
     resolveNonNetworkClientTarget.includes("settings.globalNetwork && usesLoopbackAddressOnlyRouting(settings)"),
     true,
@@ -2567,10 +2567,32 @@ test("logical router classifies clients by process tree label before hook enviro
   assert.equal(source.includes("private resolveHostDefaultGatewayClientTarget(logicalPort: number)"), true);
   assert.equal(source.includes("collectHostGatewayExposures("), true);
   assert.equal(source.includes("selectHostDefaultGatewayExposure(exposures"), true);
-  assert.equal(source.includes("this.vscodeWindowTerminalBinding?.status === \"attached\""), true);
+  // The connection names no network, so exactly one explicit network may
+  // answer it. Neither the router-owning window's binding nor the order in
+  // which backends happen to be live may pick a network per port.
+  assert.equal(resolveHostDefaultGatewayClientTarget.includes("this.getHostDefaultNetwork()?.networkId"), true);
+  assert.equal(
+    resolveHostDefaultGatewayClientTarget.includes("selectHostDefaultGatewayExposure(exposures, hostDefaultNetworkId)"),
+    true,
+  );
+  assert.equal(resolveHostDefaultGatewayClientTarget.includes("vscodeWindowTerminalBinding"), false);
   assert.equal(resolveHostDefaultGatewayClientTarget.includes("requirePreferredNetwork"), false);
-  assert.equal(resolveHostDefaultGatewayClientTarget.includes("observedExposureIds:"), true);
-  assert.equal(source.includes("function collectObservedHostGatewayExposureIds("), true);
+  assert.equal(resolveHostDefaultGatewayClientTarget.includes("observedExposureIds"), false);
+  assert.equal(source.includes("function collectObservedHostGatewayExposureIds("), false);
+  assert.equal(
+    source.includes(
+      "resolveHostDefaultNetwork(this.registry.getSnapshot().networks, readHostDefaultNetworkSetting())",
+    ),
+    true,
+    "the host default comes from the machine-scoped setting, identical in every window",
+  );
+  // The refusal is explained only where the connection is finally refused,
+  // after the legacy network-less owner had its chance.
+  assert.equal(
+    resolveNonNetworkClientTarget.indexOf("this.findNonNetworkOwnerRoute(logicalPort, clientCwd)") <
+      resolveNonNetworkClientTarget.indexOf("this.noteUnselectedHostDefaultRefusal(logicalPort)"),
+    true,
+  );
   assert.equal(source.includes("function collectGlobalSamePortListenerPorts("), true);
   assert.equal(source.includes("globalSamePortListenerPorts.has(hostPort)"), true);
   assert.equal(resolveHostDefaultGatewayClientTarget.includes("const isFixedProtocolPort = this.isFixedProtocolPort(logicalPort)"), true);

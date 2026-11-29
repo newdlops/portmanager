@@ -375,6 +375,7 @@ export class PortManagerTreeProvider
             snapshot.composeAttachments,
             getRouteRows(network.id).length,
             snapshot.vscodeWindowTerminalBinding?.networkId === network.id,
+            snapshot.hostDefaultNetwork?.networkId === network.id,
           ),
         ),
         ...buildStaleRouteScopeItems(snapshot, agentSnapshot),
@@ -623,6 +624,7 @@ export class LogicalNetworkTreeItem extends vscode.TreeItem {
     composeAttachments: readonly ComposeAttachment[] = [],
     routeCount = 0,
     isCurrentWindowNetwork = false,
+    isHostDefaultNetwork = false,
   ) {
     const attachmentCount = attachments.filter((attachment) => attachment.networkId === network.id).length;
     const exposureCount = exposures.filter((exposure) => exposure.networkId === network.id).length;
@@ -648,6 +650,7 @@ export class LogicalNetworkTreeItem extends vscode.TreeItem {
       composeCount,
       routeCount,
       isCurrentWindowNetwork,
+      isHostDefaultNetwork,
     );
     this.tooltip = buildNetworkTooltip(
       network,
@@ -657,6 +660,7 @@ export class LogicalNetworkTreeItem extends vscode.TreeItem {
       composeCount,
       routeCount,
       isCurrentWindowNetwork,
+      isHostDefaultNetwork,
     );
     this.iconPath = buildNetworkIcon(network, hasChildren);
   }
@@ -1165,7 +1169,10 @@ function buildSystemGroupItems(
         ]),
     ...snapshot.runtimes.map((runtime) => new RuntimeAdapterTreeItem(runtime)),
   ];
-  const browserRows = buildBrowserDnsDiagnosticRows(browserDns, ownerAction);
+  const browserRows = [
+    ...buildHostDefaultNetworkRows(snapshot),
+    ...buildBrowserDnsDiagnosticRows(browserDns, ownerAction),
+  ];
   const activityEntries = buildRoutingTimelineRows(snapshot, agentSnapshot);
   const activityRows: PortManagerTreeItem[] = activityEntries.length > 0
     ? activityEntries.map((row) => new RoutingTimelineTreeItem(row))
@@ -1201,6 +1208,46 @@ function buildSystemGroupItems(
     new SidebarGroupTreeItem("system.runtime", "Runtime & terminal discovery", formatRuntimeDiscoverySummary(snapshot), "terminal", runtimeRows),
     new SidebarGroupTreeItem("system.activity", "Recent activity", activityEntries.length === 0 ? "No activity" : formatSidebarCounts([{ count: activityEntries.length, singular: "event" }]), "history", activityRows),
     new SidebarGroupTreeItem("system.maintenance", "Maintenance", formatSidebarCounts([{ count: maintenanceRows.length, singular: "action" }]), "tools", maintenanceRows),
+  ];
+}
+
+/**
+ * Shows which network answers `localhost` for browsers, GUI tools, and shells
+ * attached to no network, and opens the picker. Hidden while no network exists
+ * because nothing could be selected.
+ */
+function buildHostDefaultNetworkRows(snapshot: NetworkSnapshot): PortManagerTreeItem[] {
+  if (snapshot.networks.length === 0) {
+    return [];
+  }
+
+  const selection = snapshot.hostDefaultNetwork;
+  const network = selection === undefined ? undefined : snapshot.networks.find((item) => item.id === selection.networkId);
+  const description =
+    network === undefined
+      ? "Not selected · localhost stays closed"
+      : selection?.source === "sole-network"
+        ? `${network.name} · only network`
+        : network.name;
+  const tooltip = new vscode.MarkdownString(undefined, true);
+  tooltip.isTrusted = false;
+  tooltip.appendMarkdown("**Localhost Default Network**\n\n");
+  tooltip.appendMarkdown(
+    "A process outside every logical network (a browser, a database GUI, an unattached terminal) dials the same " +
+      "`localhost:<port>` as every network, so the connection cannot say which network it means. " +
+      "Such connections reach a host-global server first, then this one network, and are refused otherwise.\n\n",
+  );
+  tooltip.appendMarkdown(
+    network === undefined
+      ? "No network is selected, so those connections are refused. Use `<network>.pm:<port>` to name a network explicitly."
+      : `Current: \`${escapeMarkdown(network.name)}\``,
+  );
+
+  return [
+    new DaemonStatusTreeItem("Localhost Default", description, network === undefined ? "circle-slash" : "home", tooltip, {
+      command: "portManager.selectHostDefaultNetwork",
+      title: "Select Host Default Network",
+    }),
   ];
 }
 
@@ -2154,6 +2201,7 @@ function buildNetworkDescription(
   composeCount: number,
   routeCount: number,
   isCurrentWindowNetwork: boolean,
+  isHostDefaultNetwork = false,
 ): string {
   const hasActivity = routeCount + attachmentCount + exposureCount + hostAccessCount + composeCount > 0;
   const state =
@@ -2168,10 +2216,12 @@ function buildNetworkDescription(
             : hasActivity
               ? "Active"
               : "Idle";
-  return formatSidebarSummary(state, [
+  const summary = formatSidebarSummary(state, [
     { count: routeCount, singular: "route" },
     { count: attachmentCount, singular: "terminal" },
   ]);
+  // Names the one network that host localhost clients outside every network reach.
+  return isHostDefaultNetwork ? `${summary} · localhost default` : summary;
 }
 
 /**
@@ -2202,6 +2252,7 @@ function buildNetworkTooltip(
   composeCount: number,
   routeCount: number,
   isCurrentWindowNetwork: boolean,
+  isHostDefaultNetwork = false,
 ): vscode.MarkdownString {
   const tooltip = new vscode.MarkdownString(undefined, true);
   tooltip.isTrusted = false;
@@ -2210,6 +2261,7 @@ function buildNetworkTooltip(
   tooltip.appendMarkdown(`- Runtime: \`${network.runtimeKind}\`\n`);
   tooltip.appendMarkdown(`- Status: \`${network.status}\`\n`);
   tooltip.appendMarkdown(`- Current VS Code Terminal Network: \`${isCurrentWindowNetwork ? "yes" : "no"}\`\n`);
+  tooltip.appendMarkdown(`- Host Default Network (localhost): \`${isHostDefaultNetwork ? "yes" : "no"}\`\n`);
   tooltip.appendMarkdown(`- Routes: \`${routeCount}\`\n`);
   tooltip.appendMarkdown(`- Attachments: \`${attachmentCount}\`\n`);
   tooltip.appendMarkdown(`- Host Bindings: \`${exposureCount}\`\n`);

@@ -225,7 +225,7 @@ test("browser DNS resolver install is UI-driven and cleans only owned resolver f
   assert.equal(networkServiceSource.includes('createdAt: "hidden-host-local-gateway"'), false);
   assert.equal(networkServiceSource.includes("selectHostLocalGatewayRedirects"), true);
   assert.equal(networkServiceSource.includes("collectGlobalSamePortListenerPorts(snapshot?.listeners ?? [])"), true);
-  assert.equal(networkServiceSource.includes("collectObservedHostGatewayExposureIds"), true);
+  assert.equal(networkServiceSource.includes("collectObservedHostGatewayExposureIds"), false);
   assert.equal(networkServiceSource.includes("requirePreferredNetwork"), false);
   assert.equal(networkServiceSource.includes("syncHostLocalGatewayRedirects"), true);
   // The pf rdr target must be the hidden redirect alias, not the browser alias:
@@ -251,7 +251,9 @@ test("browser DNS resolver install is UI-driven and cleans only owned resolver f
   assert.equal(networkServiceSource.includes("server listen calls stay free"), true);
   assert.equal(networkServiceSource.includes("occupy localhost before Django"), true);
   assert.equal(networkServiceSource.includes("selectHostDefaultGatewayExposure(portExposures"), true);
-  assert.equal(networkServiceSource.includes("preferredHostDefaultNetworkId"), true);
+  // pf redirects and the gateway resolver must name the same single network.
+  assert.equal(networkServiceSource.includes("selectHostDefaultGatewayExposure(portExposures, hostDefaultNetworkId)"), true);
+  assert.equal(networkServiceSource.includes("preferredHostDefaultNetworkId"), false);
   assert.equal(networkServiceSource.includes("resolveHostLocalGatewayNetworkId"), false);
   assert.equal(networkServiceSource.includes("hostLocalGatewayNetworkId"), false);
   assert.equal(networkServiceSource.includes("hostGatewayExposureId"), true);

@@ -10,7 +10,12 @@ import {
   getRouteTablePathForNetwork,
   ROUTE_TABLE_TTL_SECONDS_ENV,
 } from "../agent/route-table";
-import { readPortManagerSettings, openPortManagerSettings } from "../config/vscode-settings";
+import {
+  readPortManagerSettings,
+  openPortManagerSettings,
+  writeHostDefaultNetworkSetting,
+} from "../config/vscode-settings";
+import { HOST_DEFAULT_NETWORK_NONE } from "../core/networks/host-default-gateway";
 import {
   ACTUAL_LOOPBACK_HOST_ENV,
   GLOBAL_LOGICAL_NETWORK_ID,
@@ -175,6 +180,10 @@ export class PortManagerCommandController implements DisposableLike {
     this.registerCommand(context, "portManager.removeLogicalNetwork", (argument) =>
       this.removeLogicalNetwork(argument),
     ownerCommand);
+    // Writes a machine-scoped setting, so any window may run it without owning the control plane.
+    this.registerCommand(context, "portManager.selectHostDefaultNetwork", (argument) =>
+      this.selectHostDefaultNetwork(argument),
+    );
     this.registerCommand(context, "portManager.refreshTerminals", () => this.refreshTerminals(), ownerCommand);
     this.registerCommand(context, "portManager.refreshContainerServices", () => this.refreshContainerServices(), ownerCommand);
     this.registerCommand(context, "portManager.removeBrokenContainer", (argument) =>
@@ -504,6 +513,67 @@ export class PortManagerCommandController implements DisposableLike {
 
     await this.dependencies.networkService.removeNetwork(network.id);
     this.dependencies.treeProvider.refresh();
+  }
+
+  /**
+   * Chooses the one network that answers `localhost` for processes outside
+   * every logical network (browsers, GUI tools, unattached terminals).
+   *
+   * A network tree item selects that network directly; otherwise a picker also
+   * offers keeping host localhost closed and returning to the automatic rule.
+   */
+  private async selectHostDefaultNetwork(argument: unknown): Promise<void> {
+    const networkService = this.dependencies.networkService;
+    const networks = networkService.getSnapshot().networks;
+    const direct = getLogicalNetworkFromCommandArgument(argument);
+    let value: string | undefined;
+
+    if (direct !== undefined) {
+      value = direct.id;
+    } else {
+      const current = networkService.getHostDefaultNetwork();
+      const selected = await vscode.window.showQuickPick(
+        [
+          ...networks.map((network) => ({
+            label: network.name,
+            description: current?.networkId === network.id ? "current" : "",
+            detail: network.id,
+            value: network.id as string | undefined,
+          })),
+          {
+            label: "No host default network",
+            description: "",
+            detail: "Refuse localhost connections from processes outside every network, even with a single network.",
+            value: HOST_DEFAULT_NETWORK_NONE,
+          },
+          {
+            label: "Automatic",
+            description: "",
+            detail: "Use the network when exactly one exists; with several networks, refuse until one is selected.",
+            value: undefined,
+          },
+        ],
+        {
+          title: "Select Host Default Network",
+          placeHolder: "Which network answers localhost for browsers, GUI tools, and unattached terminals?",
+        },
+      );
+      if (selected === undefined) {
+        return;
+      }
+      value = selected.value;
+    }
+
+    await writeHostDefaultNetworkSetting(value);
+    this.dependencies.treeProvider.refresh();
+
+    const applied = networkService.getHostDefaultNetwork();
+    const appliedName = networks.find((network) => network.id === applied?.networkId)?.name;
+    await vscode.window.showInformationMessage(
+      appliedName === undefined
+        ? "No host default network: localhost connections from processes outside every network are refused."
+        : `Host default network: "${appliedName}". Processes outside every network reach it through localhost.`,
+    );
   }
 
   /** Refreshes OS and VS Code terminal windows. */

@@ -44,6 +44,8 @@
     "onCommand:portManager.removeLogicalNetwork",
     "onCommand:portManager.refreshTerminals",
     "onCommand:portManager.refreshContainerServices",
+    "onCommand:portManager.removeBrokenContainer",
+    "onCommand:portManager.selectHostDefaultNetwork",
     "onCommand:portManager.openNetworkTerminal",
     "onCommand:portManager.attachTerminalToNetwork",
     "onCommand:portManager.attachActiveTerminalToNetwork",
@@ -190,6 +192,12 @@
         "title": "Remove Broken Container",
         "category": "Port Manager",
         "icon": "$(trash)"
+      },
+      {
+        "command": "portManager.selectHostDefaultNetwork",
+        "title": "Select Host Default Network",
+        "category": "Port Manager",
+        "icon": "$(home)"
       },
       {
         "command": "portManager.openNetworkTerminal",
@@ -660,6 +668,11 @@
           "group": "2_ports@4"
         },
         {
+          "command": "portManager.selectHostDefaultNetwork",
+          "when": "view == portManager.processes && viewItem == logicalNetwork",
+          "group": "2_ports@5"
+        },
+        {
           "command": "portManager.saveBindingPreset",
           "when": "view == portManager.processes && viewItem == logicalNetwork",
           "group": "3_presets@1"
@@ -1098,6 +1111,12 @@
           "type": "boolean",
           "default": true,
           "description": "Treat unattached terminals as members of the reserved global logical network (fixed loopback 127.1.0.1) so no process lives outside a network and 127.0.0.1/0.0.0.0 stay Port Manager-owned ingress coordinates. Requires loopback-address-only route ownership and the logical port gateway; unattached terminals use the minimal gateway environment when those are off."
+        },
+        "portManager.hostDefaultNetwork": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Logical network (id or name) that answers localhost for processes outside every network, such as browsers, database GUIs, and unattached terminals. Those connections reach a host-global server first, then this network, and are refused otherwise. Empty: a single network is used automatically, and with several networks the connections are refused until one is selected. Use \"none\" to keep localhost closed even with a single network. Set it with the \"Select Host Default Network\" command."
         },
         "portManager.developmentLogPath": {
           "type": "string",
