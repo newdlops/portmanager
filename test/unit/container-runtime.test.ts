@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,7 +9,11 @@ import {
   ContainerNetworkRuntimeAdapter,
   type ContainerCommandRunner,
 } from "../../src/platform/network/container-runtime";
-import { ComposePublishMutator } from "../../src/platform/network/compose-publish-mutator";
+import {
+  buildVolumeCopyScript,
+  ComposePublishMutator,
+  parseSkippedVolumeCopyEntries,
+} from "../../src/platform/network/compose-publish-mutator";
 import { DEV_LOG_ENV } from "../../src/platform/dev-log";
 import {
   buildExistingCloneMutationFromCandidate,
@@ -1367,6 +1372,8 @@ test("copy mode seeds missing source containers from persisted clone volumes", a
 
   const copyArgs = calls.filter((call) => call.args[0] === "run").map((call) => call.args);
   assert.equal(copyArgs.some((args) => args.includes(`${sourceCloneVolumeName}:/from:ro`)), true);
+  const runtimeMountCopyArgs = copyArgs.find((args) => args.includes(`${sourceCloneVolumeName}:/from:ro`)) ?? [];
+  assert.deepEqual(runtimeMountCopyArgs.slice(-3), [buildVolumeCopyScript(), "sh", "/from"]);
   assert.equal(copyArgs.some((args) => args.includes("alpha-workspace-11111111_pgdata:/from:ro")), false);
   assert.equal(result.state.clonedVolumes?.[0]?.sourceName, sourceCloneVolumeName);
 
@@ -1477,6 +1484,8 @@ test("clone attach copies arbitrary directory bind mounts into isolated volumes"
   const copyArgs = calls.filter((call) => call.args[0] === "run").map((call) => call.args);
   assert.equal(copyArgs.some((args) => args.includes("--volumes-from") && args.includes("web-source")), true);
   assert.equal(copyArgs.some((args) => args.includes("/srv/uploads")), true);
+  const containerMountCopyArgs = copyArgs.find((args) => args.includes("--volumes-from")) ?? [];
+  assert.deepEqual(containerMountCopyArgs.slice(-3), [buildVolumeCopyScript(), "sh", "/srv/uploads"]);
   assert.equal(result.state.clonedVolumes?.[0]?.sourceKind, "bind");
   assert.equal(result.state.clonedVolumes?.[0]?.sourceName, uploadsDir);
   assert.equal(result.state.clonedVolumes?.[0]?.containerPath, "/srv/uploads");
@@ -1486,6 +1495,193 @@ test("clone attach copies arbitrary directory bind mounts into isolated volumes"
   assert.doesNotMatch(overrideText, /type: bind/);
   assert.match(overrideText, /name: 'pm-alpha-workspace-12345678-[a-f0-9]{12}-[a-f0-9]{8}'/);
 });
+
+test("clone attach removes clone volumes created before a failed volume copy", async (context) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "portmanager-compose-copy-rollback-"));
+  context.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const composeFile = path.join(tempDir, "compose.yaml");
+  const uploadsDir = path.join(tempDir, "uploads");
+  const cacheDir = path.join(tempDir, "cache");
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  fs.mkdirSync(cacheDir, { recursive: true });
+  fs.writeFileSync(
+    composeFile,
+    ["name: workspace", "services:", "  web:", "    image: app:latest", "    ports:", "      - 18081:8081", ""].join("\n"),
+    "utf8",
+  );
+
+  const calls: Array<readonly string[]> = [];
+  let copyRunCount = 0;
+  const mutator = new ComposePublishMutator({
+    storageDirectory: tempDir,
+    runCommand: async (_executable, args) => {
+      calls.push(args);
+      if (args[0] === "compose" && args.includes("config") && args.includes("--services")) {
+        return { stdout: "web\n", stderr: "" };
+      }
+      if (args[0] === "container" && args[1] === "ls") {
+        return {
+          stdout: JSON.stringify({
+            ID: "web-source",
+            Names: "workspace-web-1",
+            Ports: "127.0.0.1:18081->8081/tcp",
+            Labels: "com.docker.compose.project=workspace,com.docker.compose.service=web",
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "container" && args[1] === "inspect") {
+        return {
+          stdout: JSON.stringify(
+            args.slice(2).map((id) => ({
+              Id: id,
+              Config: { Labels: { "com.docker.compose.service": "web" } },
+              Mounts: [
+                { Type: "bind", Source: uploadsDir, Destination: "/srv/uploads", RW: true },
+                { Type: "bind", Source: cacheDir, Destination: "/srv/cache", RW: true },
+              ],
+            })),
+          ),
+          stderr: "",
+        };
+      }
+      if (args[0] === "run") {
+        copyRunCount += 1;
+        if (copyRunCount === 2) {
+          throw new Error("docker run failed: cp: can't create '/to/data.db': No space left on device");
+        }
+      }
+
+      return { stdout: "", stderr: "" };
+    },
+  });
+
+  await assert.rejects(
+    mutator.hidePublishedPorts({
+      runtime: "docker",
+      networkName: "Alpha",
+      attachedProjectName: "alpha-workspace-12345678",
+      hiddenHostAddress: "127.81.154.127",
+      originalProjectName: "workspace",
+      workingDirectory: tempDir,
+      composeFiles: [composeFile],
+      ports: [
+        {
+          serviceName: "web",
+          logicalPort: 18081,
+          actualHostAddress: "127.0.0.1",
+          actualHostPort: 18081,
+          containerPort: 8081,
+          protocol: "tcp",
+        },
+      ],
+    }),
+    /No space left on device/,
+  );
+
+  const createdVolumes = calls.filter((args) => args[0] === "volume" && args[1] === "create").map((args) => args[2]);
+  const removedVolumes = calls.filter((args) => args[0] === "volume" && args[1] === "rm").map((args) => args.at(-1));
+  assert.equal(createdVolumes.length, 2);
+  assert.deepEqual([...removedVolumes].sort(), [...createdVolumes].sort());
+  // The original service was stopped for the clone, so the rollback restarts it.
+  assert.equal(
+    calls.some((args) => args[0] === "compose" && args.includes("up") && args.includes("web") && !args.includes("--force-recreate")),
+    true,
+  );
+});
+
+/**
+ * Runs the volume copy script against a stub `cp` that replays BusyBox stderr,
+ * so the tolerance rules are covered without a container runtime.
+ */
+function runVolumeCopyScriptWithStubbedCp(
+  sourceDir: string,
+  cpStderrLines: readonly string[],
+  cpExitCode: number,
+): { readonly status: number | null; readonly stdout: string; readonly stderr: string } {
+  const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), "portmanager-copy-stub-"));
+  try {
+    const stderrFile = path.join(stubDir, "cp-stderr.txt");
+    fs.writeFileSync(stderrFile, cpStderrLines.map((line) => `${line}\n`).join(""), "utf8");
+    fs.writeFileSync(
+      path.join(stubDir, "cp"),
+      ["#!/bin/sh", `cat '${stderrFile}' >&2`, `exit ${cpExitCode}`, ""].join("\n"),
+      { encoding: "utf8", mode: 0o755 },
+    );
+    const result = spawnSync("/bin/sh", ["-c", buildVolumeCopyScript(), "sh", sourceDir], {
+      encoding: "utf8",
+      env: { PATH: `${stubDir}:/usr/bin:/bin` },
+    });
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+  } finally {
+    fs.rmSync(stubDir, { recursive: true, force: true });
+  }
+}
+
+test(
+  "volume copy script skips source entries that the runtime lists but cannot resolve",
+  { skip: process.platform === "win32" },
+  (context) => {
+    const sourceDir = fs.mkdtempSync(path.join(os.tmpdir(), "portmanager-copy-source-"));
+    context.after(() => fs.rmSync(sourceDir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(sourceDir, "kept.txt"), "data\n", "utf8");
+
+    const result = runVolumeCopyScriptWithStubbedCp(
+      sourceDir,
+      [
+        "cp: can't stat './.git/fsmonitor--daemon.ipc': No such file or directory",
+        "cp: can't stat './.git/worktrees/feature/fsmonitor--daemon.ipc': Not supported",
+      ],
+      1,
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(parseSkippedVolumeCopyEntries(result.stdout), [
+      "./.git/fsmonitor--daemon.ipc",
+      "./.git/worktrees/feature/fsmonitor--daemon.ipc",
+    ]);
+  },
+);
+
+test(
+  "volume copy script keeps failing when cp reports anything other than an unresolvable entry",
+  { skip: process.platform === "win32" },
+  (context) => {
+    const sourceDir = fs.mkdtempSync(path.join(os.tmpdir(), "portmanager-copy-source-"));
+    context.after(() => fs.rmSync(sourceDir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(sourceDir, "present.txt"), "data\n", "utf8");
+
+    // The entry resolves on the second look, so the copy really missed data.
+    const resolvableEntry = runVolumeCopyScriptWithStubbedCp(
+      sourceDir,
+      ["cp: can't stat './present.txt': No such file or directory"],
+      1,
+    );
+    assert.equal(resolvableEntry.status, 1);
+    assert.match(resolvableEntry.stderr, /can't stat '\.\/present\.txt'/);
+
+    const mixedErrors = runVolumeCopyScriptWithStubbedCp(
+      sourceDir,
+      [
+        "cp: can't stat './gone.ipc': No such file or directory",
+        "cp: can't create '/to/data.db': No space left on device",
+      ],
+      1,
+    );
+    assert.equal(mixedErrors.status, 1);
+    assert.match(mixedErrors.stderr, /No space left on device/);
+
+    const permissionDenied = runVolumeCopyScriptWithStubbedCp(
+      sourceDir,
+      ["cp: can't stat './private/secret': Permission denied"],
+      1,
+    );
+    assert.equal(permissionDenied.status, 1);
+
+    const silentFailure = runVolumeCopyScriptWithStubbedCp(sourceDir, [], 1);
+    assert.equal(silentFailure.status, 1);
+  },
+);
 
 test("worktree copy keeps non-stateful repository binds live in the target checkout", async (context) => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "portmanager-compose-worktree-bind-"));

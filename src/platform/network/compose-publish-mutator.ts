@@ -46,6 +46,8 @@ const VOLUME_COPY_TIMEOUT_MS = 120_000;
 const HIDDEN_PORT_DISCOVERY_ATTEMPTS = 8;
 const HIDDEN_PORT_DISCOVERY_DELAY_MS = 250;
 const VOLUME_COPY_IMAGE = "alpine:3.20";
+/** Stdout marker the volume copy script prints for each source entry it had to skip. */
+const VOLUME_COPY_SKIPPED_PREFIX = "portmanager-copy-skipped: ";
 const DEFAULT_COMPOSE_FILES = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"];
 
 export interface ComposePublishMutationInput {
@@ -583,8 +585,11 @@ export class ComposePublishMutator {
         originalStopped = true;
       }
       if (createsHiddenProject) {
+        // Mark before copying: a copy that fails midway has already created
+        // some clone volumes. Their names carry this run's id, so rollback can
+        // remove every planned name without touching another attachment.
+        clonedVolumesCreated = volumeClonePlan.volumeClones.length > 0;
         await this.copyVolumes(input.runtime, volumeClonePlan.volumeClones);
-        clonedVolumesCreated = true;
       }
       if (activeHiddenServices.length > 0) {
         hiddenProjectTouched = createsHiddenProject;
@@ -1618,7 +1623,7 @@ export class ComposePublishMutator {
 
   /** Copies the mounted data exactly as the source container sees it. */
   private async copyVolumeFromContainerMount(runtime: "docker" | "podman", volume: VolumeClonePlan): Promise<void> {
-    await this.runCommand(
+    const result = await this.runCommand(
       runtime,
       [
         "run",
@@ -1630,28 +1635,19 @@ export class ComposePublishMutator {
         VOLUME_COPY_IMAGE,
         "sh",
         "-lc",
-        [
-          "set -eu",
-          "src=$1",
-          "if [ -d \"$src\" ]; then",
-          "  cd \"$src\" && cp -a . /to",
-          "elif [ -f \"$src\" ]; then",
-          "  cp -a \"$src\" /to/",
-          "else",
-          "  exit 0",
-          "fi",
-        ].join("\n"),
+        buildVolumeCopyScript(),
         "sh",
         volume.containerPath,
       ],
       { timeoutMs: VOLUME_COPY_TIMEOUT_MS },
     );
+    logSkippedVolumeCopyEntries(volume, result);
   }
 
   /** Fallback for recovered clone metadata when no source container exists anymore. */
   private async copyVolumeFromRuntimeMount(runtime: "docker" | "podman", volume: VolumeClonePlan): Promise<void> {
     const sourceMount = `${volume.sourceName}:/from:ro`;
-    await this.runCommand(
+    const result = await this.runCommand(
       runtime,
       [
         "run",
@@ -1663,10 +1659,13 @@ export class ComposePublishMutator {
         VOLUME_COPY_IMAGE,
         "sh",
         "-lc",
-        "cd /from && cp -a . /to",
+        buildVolumeCopyScript(),
+        "sh",
+        "/from",
       ],
       { timeoutMs: VOLUME_COPY_TIMEOUT_MS },
     );
+    logSkippedVolumeCopyEntries(volume, result);
   }
 
   /** Best-effort rollback for cloned volumes created before a failed attach. */
@@ -1911,6 +1910,86 @@ export class ComposePublishMutator {
     ];
   }
 
+}
+
+/**
+ * Shell body shared by both volume copy paths. `$1` is the source path inside
+ * the copy container and the clone volume is mounted at `/to`.
+ *
+ * BusyBox `cp -a` copies every readable entry but still exits non-zero when one
+ * directory entry cannot be read. Docker Desktop file sharing lists host Unix
+ * sockets (for example Git's `.git/fsmonitor--daemon.ipc`) yet answers ENOENT
+ * or EOPNOTSUPP to `lstat`, and a live bind mount can lose files while the copy
+ * runs. An entry that the source still cannot resolve on a second look cannot
+ * belong to a point-in-time copy, so the script reports it on stdout and
+ * succeeds. Every other `cp` error, including a "can't stat" entry that
+ * resolves on the second look, still fails the attach with the original stderr.
+ */
+export function buildVolumeCopyScript(): string {
+  const statErrorPrefix = "cp: can't stat '";
+  // musl strerror text for ENOENT and EOPNOTSUPP in the pinned copy image.
+  const unresolvedEntrySuffixes = ["': No such file or directory", "': Not supported"];
+
+  return [
+    "set -eu",
+    "src=$1",
+    "if [ -f \"$src\" ]; then",
+    "  cp -a \"$src\" /to/",
+    "  exit 0",
+    "fi",
+    "[ -d \"$src\" ] || exit 0",
+    "cd \"$src\"",
+    "errors=$(mktemp)",
+    "if cp -a . /to 2>\"$errors\"; then",
+    "  exit 0",
+    "fi",
+    "fatal=0",
+    "while IFS= read -r line; do",
+    "  entry=",
+    "  case $line in",
+    ...unresolvedEntrySuffixes.flatMap((suffix) => [
+      `    "${statErrorPrefix}"*"${suffix}")`,
+      `      entry=\${line%"${suffix}"}`,
+      "      ;;",
+    ]),
+    "  esac",
+    `  entry=\${entry#"${statErrorPrefix}"}`,
+    "  if [ -z \"$entry\" ] || [ -e \"$entry\" ] || [ -L \"$entry\" ]; then",
+    "    fatal=1",
+    "  else",
+    `    printf '%s%s\\n' '${VOLUME_COPY_SKIPPED_PREFIX}' "$entry"`,
+    "  fi",
+    "done < \"$errors\"",
+    "if [ \"$fatal\" -ne 0 ] || [ ! -s \"$errors\" ]; then",
+    "  cat \"$errors\" >&2",
+    "  exit 1",
+    "fi",
+  ].join("\n");
+}
+
+/** Reads the source entries that the volume copy script reported as skipped. */
+export function parseSkippedVolumeCopyEntries(stdout: string): readonly string[] {
+  return stdout
+    .split("\n")
+    .filter((line) => line.startsWith(VOLUME_COPY_SKIPPED_PREFIX))
+    .map((line) => line.slice(VOLUME_COPY_SKIPPED_PREFIX.length));
+}
+
+/** Records skipped copy entries so a partial clone can be traced from the dev-log. */
+function logSkippedVolumeCopyEntries(volume: VolumeClonePlan, result: ContainerCommandResult): void {
+  if (!devLogEnabled()) {
+    return;
+  }
+
+  const skippedEntries = parseSkippedVolumeCopyEntries(result.stdout);
+  if (skippedEntries.length === 0) {
+    return;
+  }
+
+  devLog(
+    "ts-compose",
+    `volume copy skipped unreadable entries target=${volume.targetVolumeName} count=${skippedEntries.length} entries=${sanitizeLogText(formatStringListForLog(skippedEntries))}`,
+  );
 }
 
 function formatCommandOptionsForLog(options: { readonly timeoutMs?: number; readonly cwd?: string }): string {
