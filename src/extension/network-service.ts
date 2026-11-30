@@ -37,6 +37,7 @@ import {
   type LogicalNetworkRegistryState,
 } from "../core/networks/logical-network-registry";
 import {
+  decideBrowserDnsStartupRepair,
   describeBrowserDnsDrift,
   detectBrowserDnsDrift,
   type BrowserDnsDriftReason,
@@ -219,6 +220,8 @@ const BINDING_PRESETS_KEY = "portManager.bindingPresets.v1";
 const VSCODE_WINDOW_TERMINAL_BINDING_KEY = "portManager.vscodeWindowTerminalBinding.v1";
 // Keep the existing storage key so upgrades preserve the one-off offer throttle.
 const BROWSER_DNS_INSTALL_OFFER_SIGNATURE_KEY = "portManager.browserDnsAutoInstallSignature.v1";
+// Boot and drift of the last administrator prompt VS Code startup opened by itself.
+const BROWSER_DNS_STARTUP_REPAIR_ATTEMPT_KEY = "portManager.browserDnsStartupRepairAttempt.v1";
 const COMPOSE_PROJECT_ROUTING_FILE_NAME = "compose-project-routing.tsv";
 const COMPOSE_PROJECT_ROUTING_FILE_PREFIX = "compose-project-routing-";
 const COMPOSE_PROJECT_ROUTING_COMPOSE_SEPARATOR = ".compose-";
@@ -855,6 +858,16 @@ export class PortManagerNetworkService implements DisposableLike {
   /** Last missing-resolver signature already offered through non-privileged UI. */
   private browserDnsInstallOfferSignature: string | undefined;
 
+  /**
+   * Orders the cached-status install offer after the startup repair, so one
+   * drift never produces both a notification and an administrator prompt.
+   * `pending`: this window has not run the startup repair as owner yet.
+   * `running`: the repair is reading drift or waiting on the prompt.
+   * `handled`: the repair already showed its own warning for the current drift;
+   * the offer stays quiet until a fresh evaluation finds every alias healthy.
+   */
+  private browserDnsStartupRepairState: "pending" | "running" | "handled" | "idle" = "pending";
+
   /** Last host-local redirect signature offered during this extension-host lifetime. */
   private hostLocalGatewayRedirectInstallSignature: string | undefined;
 
@@ -1308,9 +1321,19 @@ export class PortManagerNetworkService implements DisposableLike {
      * instead of waiting for the slower control-plane reconciliation path.
      */
     this.syncBrowserDnsRecords();
-    void this.maybeOfferBrowserDnsResolverInstall();
-    await this.convergeDaemonAndRoutingState();
-    await this.syncLogicalPortRouters();
+    try {
+      await this.convergeDaemonAndRoutingState();
+      await this.syncLogicalPortRouters();
+    } finally {
+      /*
+       * Restores Local DNS state macOS dropped at restart once the DNS
+       * responder can answer the repair's final lookup check. Not awaited:
+       * owner startup, and every command waiting on it, must not stall on an
+       * administrator prompt. Runs even after a failed convergence so the
+       * install offer gate always settles.
+       */
+      void this.repairBrowserDnsDriftAtStartup();
+    }
     this.startRoutingSignalRefreshLoop();
     this.startTerminalAttachmentMarkerPolling();
 
@@ -2179,13 +2202,39 @@ export class PortManagerNetworkService implements DisposableLike {
     }
   }
 
-  /** Offers one user-driven resolver repair for each distinct missing alias set. */
+  /**
+   * Offers one user-driven resolver repair for each distinct missing alias set.
+   *
+   * Only the owner window offers, and only after its startup repair settled,
+   * so several windows or a startup administrator prompt never add duplicate
+   * notifications. The decision also waits for fresh inputs: an empty lo0
+   * cache or a pending Keychain check reads as "every alias missing", which
+   * showed the setup notification on every launch of a healthy Mac.
+   */
   private maybeOfferBrowserDnsResolverInstall(): void {
+    if (
+      !this.ownsControlPlaneLease ||
+      this.browserDnsStartupRepairState === "pending" ||
+      this.browserDnsStartupRepairState === "running"
+    ) {
+      return;
+    }
+    if (process.platform === "darwin" && !browserDnsOfferInputsFresh()) {
+      // The refresh calls back here once lo0 and Keychain trust were reread.
+      this.warmBrowserDnsAliasStatus();
+      return;
+    }
+
     const status = this.getBrowserDnsResolverStatus();
     if (!status.supported || status.missingCount === 0) {
       if (status.supported && status.missingCount === 0) {
+        this.browserDnsStartupRepairState = "idle";
         this.clearBrowserDnsInstallOfferSignature();
       }
+      return;
+    }
+    if (this.browserDnsStartupRepairState === "handled") {
+      // The startup repair already warned about this drift with a repair action.
       return;
     }
 
@@ -2216,14 +2265,10 @@ export class PortManagerNetworkService implements DisposableLike {
     // same notification. Durable suppression is written only when the user
     // explicitly dismisses it, never before an install that may fail.
     this.browserDnsInstallOfferSignature = signature;
-    const installAction = "Install Browser DNS";
+    const previouslyConfigured = hasBrowserDnsSetupEvidence();
+    const installAction = previouslyConfigured ? "Repair Local DNS" : "Install Browser DNS";
     void vscode.window
-      .showInformationMessage(
-        status.dnsRunning
-          ? "Port Manager browser aliases need one-time macOS DNS and dev TLS setup."
-          : "Port Manager browser aliases are not ready because Local DNS is stopped or setup is incomplete.",
-        installAction,
-      )
+      .showInformationMessage(buildBrowserDnsInstallOfferMessage(status, previouslyConfigured), installAction)
       .then(async (selection) => {
         if (selection !== installAction) {
           this.rememberBrowserDnsInstallOfferSignature(signature);
@@ -2270,6 +2315,95 @@ export class PortManagerNetworkService implements DisposableLike {
 
     this.browserDnsInstallOfferSignature = undefined;
     void this.context.globalState.update(BROWSER_DNS_INSTALL_OFFER_SIGNATURE_KEY, undefined);
+  }
+
+  /**
+   * Restores Local DNS state an administrator approved earlier but macOS no
+   * longer has, typically the lo0 aliases every restart removes while
+   * `/etc/hosts` and `/etc/resolver` survive. Without its alias a browser URL
+   * such as `https://name:<port>` still resolves, but the connection times out.
+   *
+   * The user chose (2026-11-30) to have startup open the administrator prompt
+   * directly instead of waiting for a notification click. The prompt opens
+   * only in the owner window, only on fresh root-owned drift (a failed lo0
+   * probe is unknown, not missing), only when an earlier approval left
+   * evidence on this Mac, and at most once per drift per boot. The attempt is
+   * recorded before the prompt opens, so a cancelled prompt turns into a
+   * warning with a repair action instead of reopening on every window reload.
+   */
+  private async repairBrowserDnsDriftAtStartup(): Promise<void> {
+    this.browserDnsStartupRepairState = "running";
+    let warningShown = false;
+    try {
+      if (process.platform !== "darwin" || !this.ownsControlPlaneLease) {
+        return;
+      }
+      const records = this.buildBrowserDnsRecordsForCurrentSettings(this.registry.getSnapshot().networks);
+      if (records.length === 0) {
+        return;
+      }
+
+      const drift = await this.detectBrowserDnsPrivilegedDrift(records);
+      const decision = decideBrowserDnsStartupRepair({
+        drift,
+        previouslyConfigured: hasBrowserDnsSetupEvidence(),
+        bootTimeSeconds: readBootTimeSeconds(),
+        lastAttempt: this.context.globalState.get<unknown>(BROWSER_DNS_STARTUP_REPAIR_ATTEMPT_KEY),
+      });
+      const driftDescription = describeBrowserDnsDrift(drift);
+      devLog(
+        "ts-browser-dns",
+        `startup repair decision=${decision.kind === "offer" ? `offer:${decision.reason}` : decision.kind} drift=${drift.length}${driftDescription === undefined ? "" : ` (${driftDescription})`}`,
+      );
+      // Ownership may have moved while lo0 was probed; the new owner repairs instead.
+      if (decision.kind !== "prompt" || !this.ownsControlPlaneLease) {
+        return;
+      }
+
+      await this.context.globalState.update(BROWSER_DNS_STARTUP_REPAIR_ATTEMPT_KEY, decision.attempt);
+      try {
+        const status = await this.installBrowserDnsResolvers({
+          triggerDescription: "Local DNS state changed since it was last approved",
+        });
+        vscode.window.setStatusBarMessage(
+          `Port Manager restored Local DNS for ${status.installedCount}/${status.records.length} browser aliases.`,
+          10_000,
+        );
+      } catch (error) {
+        warningShown = true;
+        void this.showBrowserDnsStartupRepairWarning(error, driftDescription, records[0]?.hostname);
+      }
+    } catch (error) {
+      devLog("ts-browser-dns", `startup repair failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      this.browserDnsStartupRepairState = warningShown ? "handled" : "idle";
+      if (!warningShown) {
+        // Anything the prompt did not cover, such as first-time setup or a
+        // drift this boot already prompted for, goes back to the notification.
+        this.maybeOfferBrowserDnsResolverInstall();
+      }
+    }
+  }
+
+  /**
+   * Explains a startup repair that did not finish and keeps one explicit way
+   * to retry it. A cancelled or unanswered prompt is a choice, not a failure,
+   * so it names the drift instead of quoting the osascript error.
+   */
+  private async showBrowserDnsStartupRepairWarning(
+    error: unknown,
+    driftDescription: string | undefined,
+    exampleHostname: string | undefined,
+  ): Promise<void> {
+    const repairAction = "Repair Local DNS";
+    const example = exampleHostname === undefined ? "" : ` such as "${exampleHostname}"`;
+    const message = isAdministratorPromptDeclined(error)
+      ? `Port Manager Local DNS still needs administrator approval${driftDescription === undefined ? "" : `: ${driftDescription}`}. Browser aliases${example} cannot connect until it is repaired.`
+      : `Port Manager could not restore Local DNS: ${error instanceof Error ? error.message : String(error)}`;
+    const selection = await vscode.window.showWarningMessage(message, repairAction);
+    if (selection === repairAction) {
+      void vscode.commands.executeCommand("portManager.repairLocalDns");
+    }
   }
 
   /** Uses one durable snapshot for every publisher, including proxy and URL refreshes. */
@@ -11572,6 +11706,81 @@ function readBrowserDnsOwnedHostsEntries(): readonly { readonly hostname: string
   return entries;
 }
 
+/**
+ * True once an administrator approved the Local DNS setup on this Mac. Every
+ * approval writes the owned hosts block, the `.pm` resolver, and the dev TLS
+ * material, and all of them survive a restart, unlike the lo0 aliases.
+ */
+function hasBrowserDnsSetupEvidence(): boolean {
+  if (process.platform !== "darwin") {
+    return false;
+  }
+
+  return (
+    readBrowserDnsOwnedHostsEntries().length > 0 ||
+    isBrowserDnsResolverConfigured(BROWSER_SECURE_DNS_SUFFIX) ||
+    readBrowserTlsCertificateState().available
+  );
+}
+
+/** Boot instant in epoch seconds; uptime counts from kern.boottime, so it is stable for one boot. */
+function readBootTimeSeconds(): number {
+  return Math.round(Date.now() / 1000 - os.uptime());
+}
+
+/**
+ * True when the administrator prompt was cancelled (osascript error -128) or
+ * left unanswered until the runner killed it, rather than when the setup failed.
+ */
+function isAdministratorPromptDeclined(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+
+  const failure = error as { readonly killed?: unknown; readonly message?: unknown; readonly stderr?: unknown };
+  if (failure.killed === true) {
+    return true;
+  }
+  const text = `${typeof failure.message === "string" ? failure.message : ""}\n${typeof failure.stderr === "string" ? failure.stderr : ""}`;
+  return /\(-128\)|User cancell?ed/i.test(text);
+}
+
+/**
+ * The install offer may judge only a fresh lo0 snapshot and a settled
+ * Keychain verdict. Either one stale makes every alias look missing.
+ */
+function browserDnsOfferInputsFresh(): boolean {
+  return (
+    loopbackAliasCacheIsFresh() &&
+    readCachedBrowserTlsTrustStatus(BROWSER_TLS_CA_CERT_PATH, BROWSER_TLS_SERVER_CERT_PATH).state !== "checking"
+  );
+}
+
+/** Names the layer that actually failed instead of calling every gap a one-time setup. */
+function buildBrowserDnsInstallOfferMessage(status: BrowserDnsResolverStatus, previouslyConfigured: boolean): string {
+  if (!status.dnsRunning) {
+    return "Port Manager browser aliases are not ready because Local DNS is stopped or setup is incomplete.";
+  }
+  if (!previouslyConfigured) {
+    return "Port Manager browser aliases need one-time macOS DNS and dev TLS setup.";
+  }
+
+  const incomplete = status.records.filter((record) => !record.configured);
+  const exampleOf = (records: readonly { readonly hostname: string }[]): string =>
+    records[0] === undefined ? "" : ` such as "${records[0].hostname}"`;
+  // A name that does not resolve is the deeper failure, and a new network
+  // lacks its lo0 alias too, so missing rows are reported before aliases.
+  const unresolvable = incomplete.filter((record) => !record.hostsConfigured || !record.resolverConfigured);
+  if (unresolvable.length > 0) {
+    return `Browser aliases${exampleOf(unresolvable)} are missing from /etc/hosts or /etc/resolver, so their names do not resolve until Local DNS is repaired.`;
+  }
+  const removedAliases = incomplete.filter((record) => !record.loopbackAliasConfigured);
+  if (removedAliases.length > 0) {
+    return `macOS removed Port Manager loopback aliases, as it does at every restart, so browser aliases${exampleOf(removedAliases)} cannot connect until Local DNS is repaired.`;
+  }
+  return `The dev TLS certificate for browser aliases${exampleOf(incomplete)} needs repair: ${incomplete[0]?.tlsStatusDetail ?? "it is not trusted"}.`;
+}
+
 interface LoopbackAliasCacheState {
   readonly readAtMs: number;
   readonly addresses: ReadonlySet<string>;
@@ -12283,6 +12492,9 @@ function buildBrowserDnsResolverSetupScript(
       `port ${dnsPort}`,
       "timeout 1",
       "PORTMANAGER_RESOLVER",
+      // `cat >` keeps an existing file's mode; drift checks run as the user and
+      // would report an unreadable resolver as missing after every approval.
+      `chmod 644 ${shellQuote(path.join("/etc/resolver", record.hostname))}`,
     );
   }
   if (uniqueRecords.length > 0) {
@@ -12294,6 +12506,7 @@ function buildBrowserDnsResolverSetupScript(
       `port ${dnsPort}`,
       "timeout 1",
       "PORTMANAGER_RESOLVER",
+      `chmod 644 ${shellQuote(path.join("/etc/resolver", BROWSER_SECURE_DNS_SUFFIX))}`,
     );
   }
   appendLegacyBrowserDnsResolverCleanupLines(lines);

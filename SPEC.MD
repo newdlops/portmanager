@@ -315,12 +315,22 @@ Browser bind 실패는 짧은 초기 지연 뒤 자동 재시도하고, 연속 �
 
 Browser owner는 생성된 network route table과 port shard의 생성·원자적 교체·삭제를 감지해 daemon 이벤트 누락 시에도 proxy를 재동기화한다. 짧은 고정 구간으로 변경 신호를 합치고 실제 라우팅 내용이 같은 heartbeat는 갱신을 유발하지 않는다. 소유권을 잃으면 watcher와 진행 중인 읽기의 callback을 해제하며, watcher 장애 시 기존 주기적 reconciliation이 복구 경로로 남는다.
 
-Diagnostics UI는 **Repair Local DNS** 작업을 제공해야 한다. 이 작업은 캐시된 진단 대신 `lo0`를 새로 조회하고 `/etc/resolver`, `/etc/hosts`, dev TLS 인증서를 다시 읽어, root 소유 상태가 별칭 → loopback 매핑과 실제로 어긋난 경우(새로 생겼거나 이름이 바뀐 별칭, hosts에 남은 이전 주소, 사라진 `lo0` alias, 인증서 누락·만료·hostname 미포함)에만 관리자 승인 아래 설치 스크립트를 멱등적으로 다시 적용한다. loopback 주소는 네트워크 id에서 결정되므로 매핑이 그대로이면 관리자 비밀번호를 묻지 않고, Local DNS responder 레코드 재동기화, login keychain 신뢰 복구, 브라우저 proxy 재동기화만 수행한 뒤 macOS getaddrinfo로 검증한다. Keychain 신뢰 캐시 만료(`checking`), 실패한 `lo0` 조회, 인증서 갱신 창(만료 전 30일), getaddrinfo 검증 실패는 권한 상승 사유가 아니다. 권한 없는 복구가 실패해도 자동으로 권한을 요청하지 않으며, 사용자가 명시적으로 선택한 경우에만 관리자 권한 재적용(DNS 캐시 재시작 포함)을 실행한다. macOS 재부팅으로 비영속 `lo0` alias만 사라진 경우에는 최초 설치를 지우거나 네트워크별 작업을 반복하지 않고 한 번의 사용자 작업(관리자 승인 1회)으로 복구되어야 한다.
+Diagnostics UI는 **Repair Local DNS** 작업을 제공해야 한다. 이 작업은 캐시된 진단 대신 `lo0`를 새로 조회하고 `/etc/resolver`, `/etc/hosts`, dev TLS 인증서를 다시 읽어, root 소유 상태가 별칭 → loopback 매핑과 실제로 어긋난 경우(새로 생겼거나 이름이 바뀐 별칭, hosts에 남은 이전 주소, 사라진 `lo0` alias, 인증서 누락·만료·hostname 미포함)에만 관리자 승인 아래 설치 스크립트를 멱등적으로 다시 적용한다. loopback 주소는 네트워크 id에서 결정되므로 매핑이 그대로이면 관리자 비밀번호를 묻지 않고, Local DNS responder 레코드 재동기화, login keychain 신뢰 복구, 브라우저 proxy 재동기화만 수행한 뒤 macOS getaddrinfo로 검증한다. Keychain 신뢰 캐시 만료(`checking`), 실패한 `lo0` 조회, 인증서 갱신 창(만료 전 30일), getaddrinfo 검증 실패는 권한 상승 사유가 아니다. 권한 없는 복구가 실패해도 자동으로 권한을 요청하지 않으며, 사용자가 명시적으로 선택한 경우에만 관리자 권한 재적용(DNS 캐시 재시작 포함)을 실행한다. macOS 재부팅으로 비영속 `lo0` alias만 사라진 경우에는 최초 설치를 지우거나 네트워크별 작업을 반복하지 않고 관리자 승인 1회로 복구되어야 한다.
+
+재부팅하면 `/etc/hosts`와 `/etc/resolver`는 남고 `lo0` alias만 지워지므로, 브라우저 alias 이름은 해석되지만 연결은 시간 초과로 실패한다. 그래서 VS Code가 시작되면 control-plane owner 창이 사용자의 클릭을 기다리지 않고 이 복구를 시작한다. owner 창은 `lo0`를 새로 조회하고 `/etc/hosts`, `/etc/resolver`, dev TLS 인증서를 다시 읽어, 이전 관리자 승인으로 만든 root 소유 상태가 사라졌으면 관리자 승인 창을 바로 연다. 이 자동 승인 요청은 다음 조건을 모두 지켜야 한다.
+
+- 이전 승인으로 만든 파일(Port Manager가 소유한 hosts 블록, `.pm` resolver, dev TLS 인증서) 가운데 하나라도 남아 있는 Mac에서만 연다. 설정을 한 번도 마치지 않은 Mac에는 승인 창을 열지 않고 설치 알림만 보여 준다.
+- 같은 부팅에서 같은 불일치 때문에 이미 승인 창을 열었다면 다시 열지 않는다. 시도 기록은 승인 창을 열기 전에 저장하므로, 승인 창이 떠 있는 동안 VS Code 창을 다시 로드해도 두 번째 승인 창이 열리지 않는다.
+- `lo0` 조회에 실패하면 alias가 없다고 판단하지 않는다.
+- 사용자가 승인 창을 취소하거나 응답하지 않으면 다시 묻지 않고, **Repair Local DNS** 작업이 붙은 경고를 보여 준다.
+- owner 시작 작업과 그 작업을 기다리는 명령은 승인 창 때문에 멈추면 안 된다.
 
 DNS/TLS 설치 알림은 실패 전에 영구적으로 억제 상태를 기록하면 안 된다. 설치 실패는
 실제 오류와 재시도 작업을 보여주고, 사용자가 알림을 명시적으로 닫은 경우에만 같은
 상태의 알림을 억제한다. Diagnostics는 인증서 파일 존재 여부와 별도로 실제 macOS
 Keychain trust 상태를 표시해야 한다.
+
+설치 알림을 띄울지는 control-plane owner 창에서만, 시작 복구가 끝난 뒤에 판단한다. 판단에는 새로 읽은 `lo0` 조회 결과와 확정된 Keychain 신뢰 상태만 사용한다. 비어 있는 캐시나 확인 중인 신뢰 상태를 누락으로 읽으면 정상인 Mac에서도 시작할 때마다 설치 알림이 뜨기 때문이다. 알림 문구는 실제로 어긋난 계층을 밝힌다. 재부팅으로 사라진 loopback alias, hosts나 resolver 누락, TLS 문제를 서로 다른 문구로 알린다.
 
 `localhost`/`127.0.0.1` 대상 Host Port Exposure도 같은 스니핑 리스너로 서빙한다. 개발 인증서의 SAN은 `localhost`와 `127.0.0.1`을 포함하므로 `https://localhost:<hostPort>`는 인증서로 종단되어 HTTP로 프록시되고, 평문 HTTP와 raw 프로토콜은 기존과 동일하게 동작한다. raw 네이티브 포워더만 쓰던 이전 구현에서는 브라우저의 TLS ClientHello가 평문 업스트림으로 그대로 전달되어 `ERR_SSL_PROTOCOL_ERROR`가 났고, Chrome의 HTTPS 자동 업그레이드 때문에 사용자가 `localhost:<port>`만 입력해도 이 경로를 밟았다. loopback이 아닌 호스트 주소의 exposure는 인증서가 그 이름을 커버하지 않으므로 raw 포워더를 유지한다.
 

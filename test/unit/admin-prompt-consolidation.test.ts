@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import test from "node:test";
+import ts from "typescript";
 
 /*
  * Shape tests pinning admin-prompt consolidation: one osascript approval must
@@ -107,7 +108,7 @@ test("browser DNS escalates only on fresh root-owned drift, never on cached or u
   assert.equal(ensureBody.includes("if (aliases === undefined || aliases.has(address)) {"), true);
 });
 
-test("background DNS reconciliation cannot open administrator authorization", () => {
+test("background DNS reconciliation reaches the administrator prompt only through the startup repair", () => {
   const source = readSource("src/extension/network-service.ts");
   const offerStart = source.indexOf("private maybeOfferBrowserDnsResolverInstall(): void");
   const offerEnd = source.indexOf("private rememberBrowserDnsInstallOfferSignature", offerStart);
@@ -146,6 +147,54 @@ test("background DNS reconciliation cannot open administrator authorization", ()
     assert.equal(automaticBody.includes("installBrowserDnsResolvers("), false);
     assert.equal(automaticBody.includes("allowAdministratorPrompt: true"), false);
   }
+
+  // Every privileged installer call sits behind a user action or the guarded
+  // startup repair the user chose for Local DNS state a restart removed.
+  const ast = ts.createSourceFile("network-service.ts", source, ts.ScriptTarget.ES2022, true);
+  const installCallers = new Set<string>();
+  const visit = (node: ts.Node, method: string | undefined): void => {
+    const enclosing = ts.isMethodDeclaration(node) ? node.name.getText(ast) : method;
+    if (ts.isCallExpression(node) && node.expression.getText(ast) === "this.installBrowserDnsResolvers") {
+      installCallers.add(enclosing ?? "<module>");
+    }
+    ts.forEachChild(node, (child) => visit(child, enclosing));
+  };
+  visit(ast, undefined);
+  assert.deepEqual([...installCallers].sort(), [
+    "maybeOfferBrowserDnsResolverInstall",
+    "renewBrowserTlsCertificate",
+    "repairBrowserDnsAlias",
+    "repairBrowserDnsDriftAtStartup",
+    "repairLocalDns",
+  ]);
+});
+
+test("owner startup schedules the Local DNS repair after daemon convergence without awaiting its prompt", () => {
+  const source = readSource("src/extension/network-service.ts");
+  const startupStart = source.indexOf("private async startControlPlaneOwnerServices");
+  const startupBody = source.slice(startupStart, source.indexOf("  /** Runs container-runtime probing", startupStart));
+  const convergeIndex = startupBody.indexOf("await this.convergeDaemonAndRoutingState();");
+  const repairIndex = startupBody.indexOf("void this.repairBrowserDnsDriftAtStartup();");
+
+  assert.notEqual(convergeIndex, -1);
+  // The repair's final getaddrinfo check needs the DNS responder up first.
+  assert.equal(repairIndex > convergeIndex, true);
+  // Owner startup, and every command waiting on it, must not stall on the prompt.
+  assert.equal(startupBody.includes("await this.repairBrowserDnsDriftAtStartup"), false);
+  // The repair settles the offer itself; an early offer read an empty lo0 cache.
+  assert.equal(startupBody.includes("maybeOfferBrowserDnsResolverInstall"), false);
+
+  const repairStart = source.indexOf("private async repairBrowserDnsDriftAtStartup(): Promise<void>");
+  const repairBody = source.slice(repairStart, source.indexOf("private async showBrowserDnsStartupRepairWarning", repairStart));
+  const order = [
+    "await this.detectBrowserDnsPrivilegedDrift(records)",
+    "decideBrowserDnsStartupRepair({",
+    "await this.context.globalState.update(BROWSER_DNS_STARTUP_REPAIR_ATTEMPT_KEY, decision.attempt);",
+    "await this.installBrowserDnsResolvers({",
+  ].map((needle) => repairBody.indexOf(needle));
+  assert.equal(order.every((index) => index >= 0), true, `missing guard in ${order.join(",")}`);
+  assert.deepEqual([...order].sort((left, right) => left - right), order);
+  assert.equal(repairBody.includes('if (decision.kind !== "prompt" || !this.ownsControlPlaneLease) {'), true);
 });
 
 test("background terminal discovery cannot request macOS Automation access", () => {

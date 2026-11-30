@@ -103,17 +103,145 @@ export function detectBrowserDnsDrift(
 /**
  * One clause for the administrator prompt and the dev log, naming what moved
  * (`browser alias "alpha" moved from 127.9.9.9 to 127.1.2.3`). Returns
- * `undefined` when there is no drift. The first three reasons are spelled out
+ * `undefined` when there is no drift. The first three clauses are spelled out
  * so the macOS prompt stays readable.
+ *
+ * A restart removes every lo0 alias at once while their hosts and resolver
+ * rows survive, so several such aliases collapse into one counted clause
+ * instead of filling the prompt with one address after another. An alias
+ * whose rows are missing too was never installed (a new network), so it keeps
+ * its own clause rather than being blamed on a restart.
  */
 export function describeBrowserDnsDrift(reasons: readonly BrowserDnsDriftReason[]): string | undefined {
   if (reasons.length === 0) {
     return undefined;
   }
 
-  const clauses = reasons.slice(0, 3).map(describeReason);
-  const remaining = reasons.length - clauses.length;
+  const hostnamesWithRowDrift = new Set(
+    reasons.flatMap((reason) =>
+      reason.kind === "addressChanged" || reason.kind === "hostsEntryMissing" || reason.kind === "resolverMissing"
+        ? [reason.hostname]
+        : [],
+    ),
+  );
+  const removedAliases = reasons.filter(
+    (reason) => reason.kind === "loopbackAliasMissing" && !hostnamesWithRowDrift.has(reason.hostname),
+  );
+  const allClauses =
+    removedAliases.length > 1
+      ? reasons.flatMap((reason) => {
+          if (!removedAliases.includes(reason)) {
+            return [describeReason(reason)];
+          }
+          return reason === removedAliases[0]
+            ? [`macOS removed ${removedAliases.length} loopback aliases from lo0, as it does at every restart`]
+            : [];
+        })
+      : reasons.map(describeReason);
+  const clauses = allClauses.slice(0, 3);
+  const remaining = allClauses.length - clauses.length;
   return remaining > 0 ? `${clauses.join(", ")} and ${remaining} more change${remaining === 1 ? "" : "s"}` : clauses.join(", ");
+}
+
+/**
+ * Stable key for one set of drift reasons, independent of reason order. The
+ * startup repair stores it so a cancelled prompt is not reopened for the same
+ * drift during the same boot.
+ */
+export function browserDnsDriftSignature(reasons: readonly BrowserDnsDriftReason[]): string {
+  return [...new Set(reasons.map(driftReasonKey))].sort().join("|");
+}
+
+/** One automatic administrator prompt per drift per boot, kept in VS Code global state. */
+export interface BrowserDnsStartupRepairAttempt {
+  /** Boot instant in epoch seconds; a restart starts a new prompt budget. */
+  readonly bootTimeSeconds: number;
+  /** `browserDnsDriftSignature` of the drift that prompt tried to repair. */
+  readonly signature: string;
+}
+
+export type BrowserDnsStartupRepairDecision =
+  /** Root-owned state matches every alias, so there is nothing to repair. */
+  | { readonly kind: "none" }
+  /**
+   * Leave the administrator prompt to an explicit user action. `firstSetup`:
+   * this Mac never completed the setup, so opening a password prompt at
+   * startup would install something nobody asked for. `alreadyAttempted`: this
+   * boot already opened the prompt for the same drift and it was cancelled or
+   * failed, so reopening it would turn every window reload into a prompt.
+   */
+  | { readonly kind: "offer"; readonly reason: "firstSetup" | "alreadyAttempted" }
+  /** Open the administrator prompt now; the caller records `attempt` before it opens. */
+  | { readonly kind: "prompt"; readonly attempt: BrowserDnsStartupRepairAttempt };
+
+/**
+ * The boot instant is derived from the wall clock minus uptime, so a clock
+ * step after boot moves it by seconds. Two different boots are always further
+ * apart than this, because a session plus a restart takes longer.
+ */
+export const BROWSER_DNS_STARTUP_REPAIR_BOOT_TOLERANCE_SECONDS = 30;
+
+/**
+ * Decides whether VS Code startup may open the administrator prompt by itself.
+ *
+ * The prompt opens only to restore state an administrator already approved on
+ * this Mac and macOS has since lost, typically the lo0 aliases every restart
+ * removes while `/etc/hosts` and `/etc/resolver` survive. `drift` must come
+ * from fresh reads, where a failed lo0 probe yields no alias reasons.
+ * `lastAttempt` is read from storage and validated here, so a malformed value
+ * counts as no previous attempt.
+ */
+export function decideBrowserDnsStartupRepair(input: {
+  readonly drift: readonly BrowserDnsDriftReason[];
+  /** An owned hosts row, the `.pm` resolver, or TLS material survives an earlier approval. */
+  readonly previouslyConfigured: boolean;
+  readonly bootTimeSeconds: number;
+  readonly lastAttempt: unknown;
+}): BrowserDnsStartupRepairDecision {
+  if (input.drift.length === 0) {
+    return { kind: "none" };
+  }
+  if (!input.previouslyConfigured) {
+    return { kind: "offer", reason: "firstSetup" };
+  }
+
+  const signature = browserDnsDriftSignature(input.drift);
+  const lastAttempt = parseStartupRepairAttempt(input.lastAttempt);
+  if (
+    lastAttempt !== undefined &&
+    lastAttempt.signature === signature &&
+    Math.abs(lastAttempt.bootTimeSeconds - input.bootTimeSeconds) <= BROWSER_DNS_STARTUP_REPAIR_BOOT_TOLERANCE_SECONDS
+  ) {
+    return { kind: "offer", reason: "alreadyAttempted" };
+  }
+
+  return { kind: "prompt", attempt: { bootTimeSeconds: input.bootTimeSeconds, signature } };
+}
+
+function parseStartupRepairAttempt(value: unknown): BrowserDnsStartupRepairAttempt | undefined {
+  if (typeof value !== "object" || value === null) {
+    return undefined;
+  }
+  const { bootTimeSeconds, signature } = value as Partial<Record<keyof BrowserDnsStartupRepairAttempt, unknown>>;
+  return typeof bootTimeSeconds === "number" && Number.isFinite(bootTimeSeconds) && typeof signature === "string"
+    ? { bootTimeSeconds, signature }
+    : undefined;
+}
+
+function driftReasonKey(reason: BrowserDnsDriftReason): string {
+  switch (reason.kind) {
+    case "addressChanged":
+    case "hostsEntryMissing":
+      return `${reason.kind}:${reason.hostname}:${reason.address}`;
+    case "resolverMissing":
+    case "tlsHostnameUncovered":
+      return `${reason.kind}:${reason.hostname}`;
+    case "loopbackAliasMissing":
+      return `${reason.kind}:${reason.address}`;
+    case "tlsMaterialMissing":
+    case "tlsExpired":
+      return reason.kind;
+  }
 }
 
 function describeReason(reason: BrowserDnsDriftReason): string {

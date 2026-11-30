@@ -140,10 +140,17 @@ actions → Open Network Terminal**, to open a new integrated terminal already
 attached to that specific network without changing the VS Code window default.
 
 If `pm` is missing in a separately opened terminal, run **Install or Repair pm
-Integration** under **System → Maintenance**, then start a new shell. If browser
-aliases fail after a reboot or machine migration, inspect **System → Browser
-access & DNS** and run **Repair Local DNS**; the same section reports Local DNS
-and TLS trust as separate, real runtime states.
+Integration** under **System → Maintenance**, then start a new shell.
+
+macOS removes Port Manager's loopback aliases at every restart while keeping
+`/etc/hosts` and `/etc/resolver`, so `https://<network>:<port>` still resolves
+but its connection times out. When VS Code starts after a restart, Port Manager
+rereads that state and opens the macOS administrator prompt once to restore it.
+It never does so on a Mac that has not completed the setup, and it does not
+reopen a cancelled prompt during the same boot; a warning keeps a **Repair Local
+DNS** action instead. For other failures, such as a machine migration, inspect
+**System → Browser access & DNS** and run **Repair Local DNS**; the same section
+reports Local DNS and TLS trust as separate, real runtime states.
 
 ## Legacy Routing
 
