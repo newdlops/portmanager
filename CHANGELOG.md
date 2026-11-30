@@ -4,6 +4,8 @@ All notable changes to Port Manager are documented in this file.
 
 ## Unreleased
 
+## 0.0.8279
+
 - Restore browser aliases after a macOS restart without waiting for a click. macOS removes Port Manager's lo0 aliases at every restart while `/etc/hosts` and `/etc/resolver` survive, so `https://<network>:<port>` still resolved but its connection timed out until someone found the repair action. When VS Code starts, the owner window now rereads lo0, `/etc/hosts`, `/etc/resolver` and the dev TLS material, and opens the macOS administrator prompt directly when state an earlier approval created is gone. It opens at most once per drift per boot (the attempt is recorded before the prompt appears), never on a Mac that never completed the setup, and never on a failed lo0 probe. Cancelling or ignoring it shows a warning with `Repair Local DNS` instead of reopening it on every window reload.
 - Stop showing the "one-time macOS DNS and dev TLS setup" notification on every launch of a healthy Mac. It was decided from an empty lo0 cache and a pending Keychain check, which read as every alias missing. The offer now waits for fresh lo0 and Keychain results, appears only in the owner window after the startup repair settled, and names the layer that failed (aliases removed at restart, missing hosts or resolver rows, or TLS).
 - Name a restart in the administrator prompt as one clause ("macOS removed 18 loopback aliases from lo0, as it does at every restart") instead of listing three addresses and "15 more changes".
