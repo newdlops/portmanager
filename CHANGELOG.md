@@ -4,6 +4,8 @@ All notable changes to Port Manager are documented in this file.
 
 ## Unreleased
 
+## 0.0.8280
+
 - Drop Compose services that were deleted from the compose files after attach. The attach state kept the original service list, so the generated override still defined the deleted service, and Compose rejected the whole merged project (`service "…" has neither an image nor a build context specified`). Every compose command through the terminal shim failed, including for services that still existed, and tools that read `docker compose config` misread the result (for example as a database on an anonymous volume). Each refresh now compares the persisted services with the `services:` keys in the compose files; when one is missing and `docker compose config --services` no longer lists it either, its ports, container mappings and cloned-volume rows are removed and the override is rewritten. Profile services, files with a top-level `include:` and unreadable files are left alone. Cloned Docker volumes of the removed service are kept, not deleted.
 
 ## 0.0.8279
