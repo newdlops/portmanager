@@ -61,6 +61,7 @@ import {
   usesLoopbackAddressOnlyRouting,
 } from "../core/networks/loopback-address";
 import { GuardedRoutePolicyCache, selectNonNetworkOwnerRoute } from "../core/networks/logical-route-selection";
+import { pruneComposePublishedPorts } from "../core/networks/compose-service-pruning";
 import {
   ROUTER_NON_NETWORK_VERDICT,
   RouterVerdictCache,
@@ -8025,27 +8026,47 @@ export class PortManagerNetworkService implements DisposableLike {
 
     try {
       await this.ensureComposeHiddenPublishHostsReady(mutation);
-      const overrideFile = await this.composePublishMutator.restoreHiddenPortsOverride(mutation, {
+      /*
+       * A service deleted from the compose files would stay in a readable
+       * override forever, and Compose rejects the whole merged project for it.
+       * Pruning first and forcing a rewrite keeps the persisted rows and the
+       * YAML in step with the files the user actually has.
+       */
+      const prune = await this.composePublishMutator.pruneRemovedComposeServices(mutation);
+      const removedServices = new Set(prune.removedServices);
+      const currentMutation = prune.mutation;
+      const overrideFile = await this.composePublishMutator.restoreHiddenPortsOverride(currentMutation, {
         ...options,
+        force: options.force === true || removedServices.size > 0,
         recoverToStorageDirectory: true,
         preservePublishedHostPorts:
           options.preservePublishedHostPorts ?? this.shouldPreserveComposeHiddenPublishedHostPorts(),
       });
-      const sourceComposeFiles = splitGeneratedComposeRoutingFiles(mutation.composeFiles).composeFiles;
+      const sourceComposeFiles = splitGeneratedComposeRoutingFiles(currentMutation.composeFiles).composeFiles;
       const nextMutation =
-        overrideFile === mutation.overrideFile && sameStringList(sourceComposeFiles, mutation.composeFiles)
-          ? mutation
-          : { ...mutation, composeFiles: sourceComposeFiles, overrideFile };
+        overrideFile === currentMutation.overrideFile && sameStringList(sourceComposeFiles, currentMutation.composeFiles)
+          ? currentMutation
+          : { ...currentMutation, composeFiles: sourceComposeFiles, overrideFile };
       const nextAttachment = {
         ...attachment,
         composeFiles: nextMutation.composeFiles,
+        ports: removedServices.size > 0 ? pruneComposePublishedPorts(attachment.ports, removedServices) : attachment.ports,
         mutation: nextMutation,
         status: "attached" as const,
         errorMessage: undefined,
       };
 
       if (nextMutation !== mutation || composeAttachmentRuntimeStateChanged(attachment, nextAttachment)) {
-        return this.registry.updateComposeAttachment(nextAttachment);
+        const updatedAttachment = this.registry.updateComposeAttachment(nextAttachment);
+        if (removedServices.size > 0) {
+          devLog(
+            "ts-compose",
+            `pruned services removed from compose files project=${nextMutation.attachedProjectName} services=${[...removedServices].join(",")}`,
+          );
+          const removedPorts = attachment.ports.filter((port) => removedServices.has(port.serviceName));
+          await this.removeComposeRouteProcesses(updatedAttachment, removedPorts).catch(() => undefined);
+        }
+        return updatedAttachment;
       }
 
       return attachment;

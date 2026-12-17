@@ -20,6 +20,7 @@ Logical Network, Terminal Attachment, Host Port Exposure의 순수 도메인 상
 - 브라우저 DNS의 관리자 권한 갱신 여부 판정: 별칭 → loopback 매핑과 root 소유 상태(lo0, resolver, hosts, TLS)가 실제로 어긋났을 때만 drift로 본다
 - router 귀속 캐시의 PID/시작 시각 정체성, TTL과 실제 항목 상한 유지
 - proxy 소유자들의 공통 자원 예산과 원자적 admission/lease 반환 정책
+- compose 파일에서 지워진 서비스를 저장된 Compose attach 상태(서비스, 포트, 컨테이너 매핑, 복제 볼륨 기록)에서 걷어내는 정책
 
 ## 주요 진입점
 
@@ -31,6 +32,7 @@ Logical Network, Terminal Attachment, Host Port Exposure의 순수 도메인 상
 - `browser-dns-drift.ts`
 - `router-verdict-cache.ts`
 - `proxy-resource-budget.ts`
+- `compose-service-pruning.ts`: 남은 서비스 집합을 받아 지워진 서비스의 행만 제거한다. 어떤 서비스가 남았는지는 platform 의 `ComposePublishMutator.pruneRemovedComposeServices` 가 compose 파일과 `compose config --services` 로 판정한다.
 
 ## 외부 의존성
 

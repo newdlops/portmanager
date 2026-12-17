@@ -2,6 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import {
+  findRemovedComposeServices,
+  pruneComposeMutationServices,
+  type ComposeServicePruneResult,
+} from "../../core/networks/compose-service-pruning";
 import type {
   ComposeContainerMutationMapping,
   ComposePortMutationMode,
@@ -734,38 +739,48 @@ export class ComposePublishMutator {
    * selected services, cloned volumes, and container-name lineage. Static compose
    * service discovery is repeated so no-port services with global container_name
    * values are still disabled in the restored override.
+   *
+   * Services deleted from the compose files since attach are left out, because
+   * Compose rejects an override that defines a service without image or build.
+   * Callers that persist state should prune it with `pruneRemovedComposeServices`
+   * first; this method only keeps the written YAML valid.
   */
   async restoreHiddenPortsOverride(
-    state: ComposePortMutationState,
+    persistedState: ComposePortMutationState,
     options: ComposeHiddenPortsRestoreOptions = {},
   ): Promise<string> {
     const overrideFile =
       options.recoverToStorageDirectory === true
-        ? this.getHiddenPortsOverridePath(state.attachedProjectName)
-        : state.overrideFile;
+        ? this.getHiddenPortsOverridePath(persistedState.attachedProjectName)
+        : persistedState.overrideFile;
     if (options.force !== true && (await fileIsReadable(overrideFile))) {
       return overrideFile;
     }
-    const sourceComposeFiles = this.removeGeneratedOverrideFiles(state.composeFiles);
+    const sourceComposeFiles = this.removeGeneratedOverrideFiles(persistedState.composeFiles);
 
     const sourceContext: ComposeCommandContext = {
-      runtime: state.runtime,
-      projectName: state.originalProjectName,
-      workingDirectory: state.workingDirectory,
+      runtime: persistedState.runtime,
+      projectName: persistedState.originalProjectName,
+      workingDirectory: persistedState.workingDirectory,
       composeFiles: sourceComposeFiles,
     };
-    const createsHiddenProject = state.mode === "clone" || state.mode === "copy";
+    const createsHiddenProject = persistedState.mode === "clone" || persistedState.mode === "copy";
     let definedServices: readonly string[];
     try {
       definedServices = await this.listDefinedComposeServices(sourceContext);
     } catch (error) {
       if (createsHiddenProject) {
         throw new Error(
-          `Cannot recreate generated Compose override for ${state.attachedProjectName}: failed to list Compose services. ${formatUnknownError(error)}`,
+          `Cannot recreate generated Compose override for ${persistedState.attachedProjectName}: failed to list Compose services. ${formatUnknownError(error)}`,
         );
       }
       definedServices = [];
     }
+    const declaredServices = await readComposeDeclaredServiceNames(sourceComposeFiles);
+    const state =
+      declaredServices === undefined
+        ? persistedState
+        : pruneComposeMutationServices(persistedState, new Set([...declaredServices, ...definedServices])).mutation;
     const serviceContainerNameSot = createsHiddenProject
       ? await readComposeServiceContainerNames(sourceComposeFiles)
       : new Map<string, string>();
@@ -800,6 +815,38 @@ export class ComposePublishMutator {
     );
 
     return overrideFile;
+  }
+
+  /**
+   * Removes services that were deleted from the compose files since attach.
+   *
+   * Runs on every refresh tick, so the common case only reads the compose files.
+   * `compose config --services` is asked only when a persisted service is missing
+   * from the raw `services:` keys; a service still reported by Compose (for
+   * example one created by a merge the line scanner cannot see) is kept. Any read
+   * or Compose failure keeps the persisted state unchanged.
+   */
+  async pruneRemovedComposeServices(state: ComposePortMutationState): Promise<ComposeServicePruneResult> {
+    const unchanged: ComposeServicePruneResult = { mutation: state, removedServices: [] };
+    const sourceComposeFiles = this.removeGeneratedOverrideFiles(state.composeFiles);
+    const declaredServices = await readComposeDeclaredServiceNames(sourceComposeFiles);
+    if (declaredServices === undefined || findRemovedComposeServices(state, declaredServices).length === 0) {
+      return unchanged;
+    }
+
+    let definedServices: readonly string[];
+    try {
+      definedServices = await this.listDefinedComposeServices({
+        runtime: state.runtime,
+        projectName: state.originalProjectName,
+        workingDirectory: state.workingDirectory,
+        composeFiles: sourceComposeFiles,
+      });
+    } catch {
+      return unchanged;
+    }
+
+    return pruneComposeMutationServices(state, new Set([...declaredServices, ...definedServices]));
   }
 
   /**
@@ -3086,6 +3133,87 @@ async function readComposeConfiguredProjectName(composeFile: string): Promise<st
   }
 
   return parseComposeConfiguredProjectName(text);
+}
+
+/**
+ * Reads every service key declared in the compose files without running Compose.
+ *
+ * `compose config --services` hides services behind inactive profiles, so it
+ * cannot tell "removed" from "profile not enabled". Raw `services:` keys include
+ * profile services. The result is `undefined` whenever the files cannot fully
+ * describe the service set (unreadable file, top-level `include:` that pulls
+ * services from other files); callers must then keep every persisted service.
+ */
+async function readComposeDeclaredServiceNames(
+  composeFiles: readonly string[],
+): Promise<ReadonlySet<string> | undefined> {
+  if (composeFiles.length === 0) {
+    return undefined;
+  }
+
+  const names = new Set<string>();
+  for (const composeFile of composeFiles) {
+    const text = await fs.readFile(composeFile, "utf8").catch(() => undefined);
+    const declared = text === undefined ? undefined : parseComposeDeclaredServiceNames(text);
+    if (declared === undefined) {
+      return undefined;
+    }
+
+    for (const serviceName of declared) {
+      names.add(serviceName);
+    }
+  }
+
+  return names;
+}
+
+/**
+ * Collects block-style keys directly under top-level `services:`. Shapes this
+ * line scanner cannot read with certainty (flow-style `services: {...}`,
+ * top-level `include:`) return `undefined` instead of a partial list, because
+ * a missing name would be treated as a removed service.
+ */
+function parseComposeDeclaredServiceNames(text: string): ReadonlySet<string> | undefined {
+  const names = new Set<string>();
+  let inServices = false;
+  let serviceIndent: number | undefined;
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    if (/^\s*(?:#.*)?$/.test(rawLine)) {
+      continue;
+    }
+
+    const indent = rawLine.length - rawLine.trimStart().length;
+    const trimmed = rawLine.trim();
+    if (indent === 0) {
+      if (/^include\s*:/.test(trimmed)) {
+        return undefined;
+      }
+      if (/^services\s*:/.test(trimmed) && !/^services\s*:\s*(?:#.*)?$/.test(trimmed)) {
+        return undefined;
+      }
+      inServices = /^services\s*:/.test(trimmed);
+      serviceIndent = undefined;
+      continue;
+    }
+    if (!inServices) {
+      continue;
+    }
+
+    serviceIndent ??= indent;
+    if (indent !== serviceIndent) {
+      continue;
+    }
+
+    const separatorIndex = rawLine.indexOf(":", indent);
+    const serviceName = separatorIndex < 0 ? undefined : parseYamlMapKey(rawLine.slice(indent, separatorIndex));
+    if (serviceName === undefined || serviceName.startsWith("<<")) {
+      continue;
+    }
+    names.add(serviceName);
+  }
+
+  return names;
 }
 
 async function readComposeServiceContainerNames(
